@@ -19,6 +19,8 @@ limitations under the License.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <torch/all.h>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #define THREADS_PER_BLOCK 128
 
@@ -120,6 +122,8 @@ void lightning_attention_decode(
     const torch::Tensor& slope,
     torch::Tensor output,
     torch::Tensor new_kv) {
+  DEBUG_TRACE_PARAMS(q, k, v, past_kv, slope, output, new_kv);
+  DEBUG_DUMP_PARAMS(q, k, v, past_kv, slope, output, new_kv);
   TORCH_CHECK(q.is_contiguous(), "q must be contiguous");
   TORCH_CHECK(k.is_contiguous(), "k must be contiguous");
   TORCH_CHECK(v.is_contiguous(), "v must be contiguous");

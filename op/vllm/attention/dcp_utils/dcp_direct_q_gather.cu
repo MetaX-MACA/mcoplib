@@ -11,6 +11,9 @@
 
 #include "dcp_direct_common.cuh"
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 namespace {
 
 using vllm::direct_dcp::check_cuda_launch;
@@ -88,6 +91,8 @@ void direct_dcp_q_gather(const torch::Tensor& local_query,
                          int64_t rank, int64_t max_num_tokens,
                          int64_t padded_num_heads, int64_t query_mc_ptr,
                          int64_t signal_mc_ptr) {
+  DEBUG_TRACE_PARAMS(local_query, final_query, received_signal, completion, epoch, world_size, rank, max_num_tokens, padded_num_heads, query_mc_ptr, signal_mc_ptr);
+  DEBUG_DUMP_PARAMS(local_query, final_query, received_signal, completion, epoch, world_size, rank, max_num_tokens, padded_num_heads, query_mc_ptr, signal_mc_ptr);
   using torch::ScalarType;
 
   TORCH_CHECK(local_query.is_cuda(), "local query must be a CUDA tensor");

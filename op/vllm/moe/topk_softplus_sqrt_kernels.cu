@@ -32,6 +32,8 @@
 typedef __hip_bfloat16 __nv_bfloat16;
 typedef __hip_bfloat162 __nv_bfloat162;
 #endif
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -1002,6 +1004,8 @@ void topk_softplus_sqrt(
     const c10::optional<torch::Tensor>& is_padding,
     const c10::optional<torch::Tensor>& bias_vl,
     int64_t image_sentinel_lo) {
+  DEBUG_TRACE_PARAMS(topk_weights, topk_indices, token_expert_indices, gating_output, renormalize, routed_scaling_factor, correction_bias, input_ids, tid2eid, is_padding, bias_vl, image_sentinel_lo);
+  DEBUG_DUMP_PARAMS(topk_weights, topk_indices, token_expert_indices, gating_output, renormalize, routed_scaling_factor, correction_bias, input_ids, tid2eid, is_padding, bias_vl, image_sentinel_lo);
   const int num_experts = gating_output.size(-1);
   const auto num_tokens = gating_output.numel() / num_experts;
   const int topk = topk_weights.size(-1);

@@ -28,6 +28,8 @@
 #include "minimax_reduce_rms_kernel.h"
 
 #include <algorithm>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #define FINAL_MASK 0xffffffff
 #define MINIMAX_REDUCE_RMS_WARP_SIZE 32
@@ -833,6 +835,8 @@ torch::Tensor minimax_allreduce_rms(torch::Tensor const& input,
                                     torch::Tensor const& norm_weight,
                                     torch::Tensor workspace, int64_t const rank,
                                     int64_t const nranks, double const eps) {
+  DEBUG_TRACE_PARAMS(input, norm_weight, workspace, rank, nranks, eps);
+  DEBUG_DUMP_PARAMS(input, norm_weight, workspace, rank, nranks, eps);
   auto allreduce_params = vllm::tensorrt_llm::MiniMaxReduceRMSParams();
 
   allreduce_params.nranks = static_cast<int>(nranks);
@@ -861,6 +865,8 @@ std::tuple<torch::Tensor, torch::Tensor> minimax_allreduce_rms_qk(
     torch::Tensor const& norm_weight_k, torch::Tensor workspace,
     int64_t const q_size, int64_t const kv_size, int64_t const rank,
     int64_t const nranks, double const eps) {
+  DEBUG_TRACE_PARAMS(qkv, norm_weight_q, norm_weight_k, workspace, q_size, kv_size, rank, nranks, eps);
+  DEBUG_DUMP_PARAMS(qkv, norm_weight_q, norm_weight_k, workspace, q_size, kv_size, rank, nranks, eps);
   TORCH_CHECK(qkv.dim() == 2, "minimax_allreduce_rms_qk: qkv must be 2D");
   TORCH_CHECK(qkv.is_contiguous(),
               "minimax_allreduce_rms_qk: qkv must be contiguous");

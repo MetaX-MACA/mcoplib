@@ -67,6 +67,13 @@ void fused_add_rms_norm(torch::Tensor& input,     // [..., hidden_size]
                         torch::Tensor& residual,  // [..., hidden_size]
                         std::optional<torch::Tensor> weight,
                         double epsilon, bool zero_centered = false);
+// Separate op: input_inplace and out independently select normalization outputs.
+void fused_add_rms_norm_out(torch::Tensor& input,
+                            torch::Tensor& residual,
+                            std::optional<torch::Tensor> weight,
+                            double epsilon, bool zero_centered = false,
+                            std::optional<torch::Tensor> out = std::nullopt,
+                            bool input_inplace = true);
 //Todo：fused_qk_norm_rope算子新增参数，部分依赖（async_util.cuh），先保持原样
 // void fused_qk_norm_rope(torch::Tensor& qkv, int64_t num_heads_q,
 //                         int64_t num_heads_k, int64_t num_heads_v,
@@ -91,13 +98,21 @@ step5_fused_qk_norm_rope(
     const std::optional<torch::Tensor>& q_out,
     const std::optional<torch::Tensor>& k_out,
     const std::optional<torch::Tensor>& v_out);
+
+void fused_deepseek_v4_kv_rope_insert(
+    torch::stable::Tensor const& kv, torch::stable::Tensor& k_cache,
+    torch::stable::Tensor const& slot_mapping,
+    torch::stable::Tensor const& position_ids,
+    torch::stable::Tensor const& cos_sin_cache, int64_t cache_block_size,
+    std::optional<torch::stable::Tensor> fp8_scale, bool kv_mxfp8);
                         
 torch::stable::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
     torch::stable::Tensor const& q_in, torch::stable::Tensor const& kv,
     torch::stable::Tensor& k_cache, torch::stable::Tensor const& slot_mapping,
     torch::stable::Tensor const& position_ids,
     torch::stable::Tensor const& cos_sin_cache, int64_t q_head_padded,
-    double eps, int64_t cache_block_size, bool apply_q_norm, bool kv_mxfp8);
+    double eps, int64_t cache_block_size, bool apply_q_norm, bool kv_mxfp8,
+    bool apply_q_rope, bool is_q_interleaved);
 
 void fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert_out(
     torch::Tensor const& q_in, torch::Tensor const& kv,
@@ -177,6 +192,15 @@ void persistent_topk(const torch::Tensor& logits, const torch::Tensor& lengths,
 
 torch::Tensor region_topk_ids(const torch::Tensor& logits,
                               const torch::Tensor& lengths, int64_t topk);
+
+void prepare_topk_scores(const torch::Tensor& scores_in,
+                         const torch::Tensor& summary_valid,
+                         const torch::Tensor& row_starts,
+                         const torch::Tensor& row_ends,
+                         torch::Tensor& scores_out,
+                         int64_t num_regions,
+                         int64_t padded_regions,
+                         bool has_summary_valid);
 
 void stable_topk_gathered(torch::Tensor gathered, torch::Tensor out,
                           int64_t topk);
@@ -363,14 +387,16 @@ void dynamic_scaled_int8_quant(torch::Tensor& out, torch::Tensor const& input,
                                torch::Tensor& scales,
                                std::optional<torch::Tensor> const& azp);
 
-torch::Tensor gptq_gemm(torch::Tensor a, torch::Tensor b_q_weight,
-                        torch::Tensor b_gptq_qzeros,
-                        torch::Tensor b_gptq_scales, torch::Tensor b_g_idx,
-                        bool use_exllama, int64_t bit, int64_t group_size,
-                        torch::Tensor perm_space, torch::Tensor temp_space,
-                        bool dtype_bf16);
+torch::stable::Tensor gptq_gemm(
+    torch::stable::Tensor a, torch::stable::Tensor b_q_weight,
+    torch::stable::Tensor b_gptq_qzeros, torch::stable::Tensor b_gptq_scales,
+    bool use_exllama, bool use_v2_format, int64_t bit);
 
 void gptq_shuffle(torch::Tensor q_weight, torch::Tensor q_perm, int64_t bit);
+
+torch::Tensor stable_topk_from_gathered_candidates(
+    torch::Tensor gathered, int64_t topk,
+    std::optional<torch::Tensor> out = std::nullopt);
 
 void static_scaled_fp8_quant(
     torch::Tensor& out, torch::Tensor const& input, torch::Tensor const& scale,
@@ -425,8 +451,8 @@ void selective_scan_fwd(
 void dsv3_fused_a_gemm(torch::Tensor& output, torch::Tensor const& mat_a,
                        torch::Tensor const& mat_b, bool enable_pdl);
 
-void fp32_router_gemm(torch::Tensor& output, torch::Tensor const& mat_a,
-                      torch::Tensor const& mat_b);
+void fp32_router_gemm(torch::stable::Tensor& output, torch::stable::Tensor const& mat_a,
+                      torch::stable::Tensor const& mat_b);
 
 // Todo:PTX2CPP，minimax_reduce_rms_kernel中有两个device函数依赖PTX
 torch::Tensor minimax_allreduce_rms(torch::Tensor const& input,
@@ -456,7 +482,7 @@ void hisparse_resolve_residency(
     torch::Tensor& device_global_indices,
     torch::Tensor& lru_slots,
     std::optional<torch::Tensor> const& request_state_indices,
-    int64_t region_stride,
+    int64_t region_stride, int64_t max_union_rows,
     std::optional<torch::Tensor> const& miss_mask,
     std::optional<torch::Tensor> const& stats,
     std::optional<torch::Tensor> const& attention_indices,
@@ -513,7 +539,9 @@ void fused_minimax_m3_qknorm_rope_kv_insert(
     std::optional<torch::stable::Tensor> q_out,
     std::optional<torch::stable::Tensor> index_q_out,
     const std::string& kv_cache_dtype, bool skip_index_branch,
-    std::optional<torch::stable::Tensor> q_fp8_out, double q_fp8_scale);
+    std::optional<torch::stable::Tensor> q_fp8_out, double q_fp8_scale,
+    std::optional<torch::stable::Tensor> kv_k_scale,
+    std::optional<torch::stable::Tensor> kv_v_scale);
 
 void fused_kimi_k3_mla_key_concat_kv_cache_insert(
     torch::Tensor& q, torch::Tensor const& k_nope,
@@ -608,6 +636,26 @@ void fused_gdn_decode_post_conv_mtp(
 
 #endif
 
+#ifdef VLLM_ENABLE_BEAM_KERNELS
+void beam_allreduce_norm(
+    torch::stable::Tensor const& input, torch::stable::Tensor const& residual,
+    std::optional<torch::stable::Tensor> post_weight,
+    std::optional<torch::stable::Tensor> next_weight,
+    torch::stable::Tensor& hidden,
+    std::optional<torch::stable::Tensor> normalized, int64_t buffer_ptrs,
+    torch::stable::Tensor& flags, int64_t multicast_ptr, int64_t local_ptr,
+    int64_t world, int64_t rank, double post_eps, double next_eps,
+    double x_scale, double r_scale, bool post_norm, bool next_norm, bool scaled,
+    bool one_shot, bool small_batch,
+    std::optional<torch::stable::Tensor> experts,
+    std::optional<torch::stable::Tensor> expert_weights,
+    std::optional<torch::stable::Tensor> permutation, double routed_scale);
+void beam_allreduce(torch::stable::Tensor const& input,
+                    torch::stable::Tensor& output, int64_t buffer_ptrs,
+                    torch::stable::Tensor& flags, int64_t multicast_ptr,
+                    int64_t world, int64_t rank);
+#endif
+
 #ifdef VLLM_ENABLE_KIMI_K3_ATTN_RES
 void kimi_k3_attn_res(torch::Tensor& prefix,
                       std::optional<torch::Tensor> delta,
@@ -642,6 +690,10 @@ void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::Tensor& inp,
                                   torch::Tensor& out,
                                   fptr_t local_buffer, fptr_t epoch_buffer,
                                   int64_t stage_sz_bytes);
+void mnnvl_multimem_reduce_scatter(fptr_t _fa, torch::Tensor& inp,
+                                   torch::Tensor& out,
+                                   fptr_t local_buffer, fptr_t multicast_buffer,
+                                   int64_t stage_sz_bytes, int64_t block_limit);
 void dispose(fptr_t _fa);
 int64_t meta_size();
 void register_buffer(fptr_t _fa, const std::vector<int64_t>& fake_ipc_ptrs);
@@ -671,3 +723,6 @@ void ngram_compute_n_gram_ids(
     torch::Tensor& exclusive_req_len_sums,
     torch::Tensor& ne_token_table, torch::Tensor& row_indices,
     torch::Tensor& column_starts, torch::Tensor& n_gram_ids);
+
+torch::stable::Tensor hadacore_transform(torch::stable::Tensor x, bool inplace);
+

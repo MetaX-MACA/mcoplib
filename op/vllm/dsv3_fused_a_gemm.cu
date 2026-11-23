@@ -34,6 +34,9 @@
 #include <algorithm>
 #include <cstring>
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 namespace {
 
 inline int getSMVersion() {
@@ -840,6 +843,8 @@ void invokeFusedAGemmForTokens(T* output, T const* mat_a, T const* mat_b,
 
 void dsv3_fused_a_gemm(torch::Tensor& output, torch::Tensor const& mat_a,
                        torch::Tensor const& mat_b, bool enable_pdl) {
+  DEBUG_TRACE_PARAMS(output, mat_a, mat_b, enable_pdl);
+  DEBUG_DUMP_PARAMS(output, mat_a, mat_b, enable_pdl);
   TORCH_CHECK(mat_a.dim() == 2 && mat_b.dim() == 2 && output.dim() == 2);
   int const num_tokens = mat_a.size(0);
   int const hd_in = mat_a.size(1);

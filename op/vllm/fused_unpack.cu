@@ -8,6 +8,8 @@
 
 #include "cuda_compat.h"
 #include "dispatch_utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 //#include "type_convert.cuh"
 
 namespace vllm {
@@ -93,6 +95,8 @@ void fused_unpack(
     torch::Tensor& topk_ids,
     torch::Tensor& scale)
 {
+  DEBUG_TRACE_PARAMS(packed, topk, n, topk_weights, topk_ids, scale);
+  DEBUG_DUMP_PARAMS(packed, topk, n, topk_weights, topk_ids, scale);
     // Params check
     TORCH_CHECK(packed.is_cuda(), "packed must be on CUDA");
     TORCH_CHECK(packed.dtype() == torch::kFloat32, "packed must be float32");

@@ -4,6 +4,8 @@
 #include "../kernel/dispatch_utils.h"
 #include <maca_fp8.h>
 #include "../include/silu_mul_clamp_dsv4.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 namespace {
     
     typedef __NATIVE_VECTOR__(2, float) v2f;
@@ -85,6 +87,9 @@ __global__ __launch_bounds__(1024) void silu_mul_clamp_kernel(
 
 void silu_and_mul_clamp(const torch::Tensor& input,
                         torch::Tensor& output, float swiglu_limit) {
+  DEBUG_TRACE_PARAMS(input, output, swiglu_limit);
+  DEBUG_DUMP_PARAMS(input, output, swiglu_limit);
+
   TORCH_CHECK(input.is_contiguous());
   TORCH_CHECK(output.is_contiguous());
   TORCH_CHECK(input.scalar_type() == output.scalar_type());

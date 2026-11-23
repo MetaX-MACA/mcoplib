@@ -14,6 +14,8 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -990,6 +992,8 @@ void fused_kda_decode(
     torch::Tensor& out, std::optional<double> lower_bound,
     std::optional<torch::Tensor> output_gate,
     std::optional<torch::Tensor> norm_weight, double norm_eps) {
+  DEBUG_TRACE_PARAMS(x, weight, bias, conv_state, raw_g, raw_beta, a_log, dt_bias, state_indices, state, out, lower_bound, output_gate, norm_weight, norm_eps);
+  DEBUG_DUMP_PARAMS(x, weight, bias, conv_state, raw_g, raw_beta, a_log, dt_bias, state_indices, state, out, lower_bound, output_gate, norm_weight, norm_eps);
   using torch::headeronly::ScalarType;
   constexpr int kHeadDim = 128;
   constexpr int kConvWidth = 4;

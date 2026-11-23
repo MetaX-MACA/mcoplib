@@ -36,6 +36,8 @@
 #include <vector>
 
 #include "../include/chunk_gated_delta_rule_fwd_h.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -1329,6 +1331,9 @@ chunk_gated_delta_rule_fwd_h(
     std::optional<torch::Tensor> const& chunk_indices,
     bool use_exp2, std::optional<int64_t> block_v,
     std::optional<int64_t> num_warps, int64_t num_stages) {
+  DEBUG_TRACE_PARAMS(k, w, u, g, gk, initial_state, initial_state_indices, save_new_value, cu_seqlens, chunk_indices, use_exp2, block_v, num_warps, num_stages);
+  DEBUG_DUMP_PARAMS(k, w, u, g, gk, initial_state, initial_state_indices, save_new_value, cu_seqlens, chunk_indices, use_exp2, block_v, num_warps, num_stages);
+
   TORCH_CHECK(k.dim() == 4, "k must have shape [B, T, Hg, K]");
   TORCH_CHECK(u.dim() == 4, "u must have shape [B, T, H, V]");
   int64_t const B = k.size(0);
@@ -1443,6 +1448,9 @@ void chunk_gated_delta_rule_fwd_h_native_out(
     int64_t sequences,
     int64_t chunks_per_sequence, bool use_exp2, bool ragged,
     bool state_bf16, std::optional<torch::Tensor> const& g) {
+  DEBUG_TRACE_PARAMS(k, w, u, gk, initial_state, initial_state_indices, cu_seqlens, chunk_offsets, h, v_new, sequences, chunks_per_sequence, use_exp2, ragged, state_bf16, g);
+  DEBUG_DUMP_PARAMS(k, w, u, gk, initial_state, initial_state_indices, cu_seqlens, chunk_offsets, h, v_new, sequences, chunks_per_sequence, use_exp2, ragged, state_bf16, g);
+
   const bool save_new_value = v_new.has_value();
   const bool has_g = g.has_value();
   const bool has_gk = gk.has_value();
@@ -1650,6 +1658,9 @@ std::string chunk_gated_delta_rule_fwd_h_coverage(
     int64_t block_v, int64_t num_warps, int64_t num_stages, int64_t N,
     int64_t NT, bool has_g, bool has_gk, bool has_v_new, bool has_cu_seqlens,
     bool tail_free) {
+  DEBUG_TRACE_PARAMS(B, T, Hg, K, H, V, block_v, num_warps, num_stages, N, NT, has_g, has_gk, has_v_new, has_cu_seqlens, tail_free);
+  DEBUG_DUMP_PARAMS(B, T, Hg, K, H, V, block_v, num_warps, num_stages, N, NT, has_g, has_gk, has_v_new, has_cu_seqlens, tail_free);
+
   Contract c;
   c.B = static_cast<int>(B);
   c.T = static_cast<int>(T);

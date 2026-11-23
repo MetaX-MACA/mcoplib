@@ -6,6 +6,8 @@
 #include "vec_dtypes.cuh"
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 template <typename T>
 __global__ void
@@ -94,6 +96,8 @@ __global__ void per_tensor_quant_fp8_kernel(
 }
 
 void sgl_per_tensor_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch::Tensor output_s, bool is_static) {
+  DEBUG_TRACE_PARAMS(input, output_q, output_s, is_static);
+  DEBUG_DUMP_PARAMS(input, output_q, output_s, is_static);
   CHECK_INPUT(input);
   CHECK_INPUT(output_q);
   CHECK_INPUT(output_s);

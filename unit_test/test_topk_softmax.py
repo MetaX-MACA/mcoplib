@@ -180,7 +180,7 @@ def _reference_topk(gating_output, topk, renormalize=False, bias=None, is_paddin
     if is_padding is not None:
         mask = is_padding.unsqueeze(-1)
         weights = torch.where(mask, torch.zeros_like(weights), weights)
-        indices = torch.where(mask, torch.full_like(indices, gating_output.shape[1]), indices)
+        indices = torch.where(mask, torch.full_like(indices, -1), indices)
 
     return weights, indices
 
@@ -256,7 +256,7 @@ def _check_topk_indices(actual, expected, is_padding=None, num_experts=None, pad
 
     if is_padding.any():
         if padding_index is None:
-            padding_index = num_experts
+            padding_index = -1
 
         actual_padding = actual[is_padding]
 
@@ -465,7 +465,7 @@ def test_topk_softmax_bias_is_padding(num_experts, topk):
     is_padding[4] = True
     is_padding[7] = True
 
-    _run_case(8, num_experts, topk, dtype=torch.float16, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(8, num_experts, topk, dtype=torch.float16, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -482,7 +482,7 @@ def test_topk_softmax_bias_is_padding_renormalize(num_experts, topk):
     is_padding[4] = True
     is_padding[7] = True
 
-    _run_case(8, num_experts, topk, dtype=torch.float16, renormalize=True, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(8, num_experts, topk, dtype=torch.float16, renormalize=True, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -541,7 +541,7 @@ def test_topk_softmax_generic_padding_renormalize(num_experts, topk, padding_typ
 def test_topk_softmax_common_opt_padding(num_experts, topk):
     is_padding = torch.tensor([False, True, False, True, False, False, True, False], device="cuda", dtype=torch.bool)
 
-    _run_case(8, num_experts, topk, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(8, num_experts, topk, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -555,7 +555,7 @@ def test_topk_softmax_common_opt_all_features(num_experts, topk):
 
     is_padding = torch.tensor([False, True, False, True, False, False, True, False], device="cuda", dtype=torch.bool)
 
-    _run_case(8, num_experts, topk, dtype=torch.float16, renormalize=True, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(8, num_experts, topk, dtype=torch.float16, renormalize=True, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -579,7 +579,7 @@ def test_topk_softmax_optimized_padding(num_experts, topk, padding_type):
     elif padding_type == "all":
         is_padding[:] = True
 
-    _run_case(16, num_experts, topk, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(16, num_experts, topk, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -603,7 +603,7 @@ def test_topk_softmax_optimized_padding_renormalize(num_experts, topk, padding_t
     elif padding_type == "all":
         is_padding[:] = True
 
-    _run_case(16, num_experts, topk, dtype=torch.float16, renormalize=True, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(16, num_experts, topk, dtype=torch.float16, renormalize=True, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -719,7 +719,7 @@ def test_topk_softmax_128_decode_padding(padding_type):
     elif padding_type == "all":
         is_padding[:] = True
 
-    _run_case(16, 128, 8, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=128)
+    _run_case(16, 128, 8, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -748,7 +748,7 @@ def test_topk_softmax_128_decode_bias_padding(padding_type):
     elif padding_type == "all":
         is_padding[:] = True
 
-    _run_case(16, num_experts, topk, dtype=torch.float16, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=128)
+    _run_case(16, num_experts, topk, dtype=torch.float16, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -777,7 +777,7 @@ def test_topk_softmax_128_decode_bias_padding_renormalize(padding_type):
     elif padding_type == "all":
         is_padding[:] = True
 
-    _run_case(16, num_experts, topk, dtype=torch.float16, renormalize=True, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=128)
+    _run_case(16, num_experts, topk, dtype=torch.float16, renormalize=True, bias=bias, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -809,7 +809,7 @@ def test_topk_softmax_256_decode_padding(padding_type):
     elif padding_type == "all":
         is_padding[:] = True
 
-    _run_case(16, 256, 8, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=256)
+    _run_case(16, 256, 8, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -832,7 +832,7 @@ def test_topk_softmax_256_decode_padding_renormalize(padding_type):
     elif padding_type == "all":
         is_padding[:] = True
 
-    _run_case(16, 256, 8, dtype=torch.float16, renormalize=True, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=256)
+    _run_case(16, 256, 8, dtype=torch.float16, renormalize=True, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -844,7 +844,7 @@ def test_topk_softmax_256_decode_padding_renormalize(padding_type):
 def test_topk_softmax_all_padding_optimized(num_experts, topk, renormalize):
     is_padding = torch.ones(8, device="cuda", dtype=torch.bool)
 
-    _run_case(8, num_experts, topk, dtype=torch.float16, renormalize=renormalize, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(8, num_experts, topk, dtype=torch.float16, renormalize=renormalize, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -1003,7 +1003,7 @@ def test_topk_softmax_token_expert_indices(num_experts, topk):
 # Padding source rows
 # ============================================================
 
-@pytest.mark.parametrize("num_experts,topk,padding_index", [(96, 8, 96), (128, 8, 128), (224, 8, 224), (256, 8, 256), (512, 8, 512), (520, 8, -1), (640, 8, -1), (768, 8, -1), (1000, 8, -1)])
+@pytest.mark.parametrize("num_experts,topk,padding_index", [(96, 8, -1), (128, 8, -1), (224, 8, -1), (256, 8, -1), (512, 8, -1), (520, 8, -1), (640, 8, -1), (768, 8, -1), (1000, 8, -1)])
 def test_topk_softmax_padding_source_rows(num_experts, topk, padding_index):
     num_tokens = 16
 
@@ -1052,7 +1052,7 @@ def test_topk_softmax_large_tokens_padding(num_experts, topk, num_tokens):
     is_padding = torch.zeros(num_tokens, device="cuda", dtype=torch.bool)
     is_padding[::7] = True
 
-    _run_case(num_tokens, num_experts, topk, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=num_experts)
+    _run_case(num_tokens, num_experts, topk, dtype=torch.float16, is_padding=is_padding, rtol=8e-3, atol=8e-3, padding_index=-1)
 
 
 # ============================================================
@@ -1174,4 +1174,4 @@ def test_topk_softmax_api_full_arguments():
     assert token_expert_indices.dtype == torch.int32
 
     _check_padding_weights(topk_weights, is_padding)
-    assert torch.all(topk_indices[is_padding] == num_experts)
+    assert torch.all(topk_indices[is_padding] == -1)

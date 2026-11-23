@@ -12,6 +12,8 @@
   #include <hipcub/util_type.hpp>
   #include <hipcub/hipcub.hpp>
 #endif
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 typedef __NATIVE_VECTOR__(4, float) v4f32;
 typedef __NATIVE_VECTOR__(4, _Float16) v4f16;
@@ -2949,6 +2951,8 @@ void static_scaled_int8_quant(torch::Tensor& out,          // [..., hidden_size]
                               torch::Tensor const& input,  // [..., hidden_size]
                               torch::Tensor const& scale,
                               c10::optional<torch::Tensor> const& azp) {
+  DEBUG_TRACE_PARAMS(out, input, scale, azp);
+  DEBUG_DUMP_PARAMS(out, input, scale, azp);
   TORCH_CHECK(input.is_contiguous());
   TORCH_CHECK(out.is_contiguous());
   TORCH_CHECK(scale.numel() == 1);
@@ -2980,6 +2984,8 @@ void dynamic_scaled_int8_quant(
     torch::Tensor& out,          // [..., hidden_size]
     torch::Tensor const& input,  // [..., hidden_size]
     torch::Tensor& scales, c10::optional<torch::Tensor> const& azp) {
+  DEBUG_TRACE_PARAMS(out, input, scales, azp);
+  DEBUG_DUMP_PARAMS(out, input, scales, azp);
   TORCH_CHECK(input.is_contiguous());
   TORCH_CHECK(out.is_contiguous());
   TORCH_CHECK(scales.is_contiguous());
@@ -3132,6 +3138,8 @@ void fused_silu_mul_dq_mask_quant_pack(
     c10::optional<double> _swiglu_limit,
     c10::optional<at::Tensor> weight)
 {
+  DEBUG_TRACE_PARAMS(out, input, mask, _swiglu_limit, weight);
+  DEBUG_DUMP_PARAMS(out, input, mask, _swiglu_limit, weight);
   TORCH_CHECK(input.is_contiguous());
   TORCH_CHECK(out.is_contiguous());
   TORCH_CHECK(mask.is_contiguous());
@@ -3188,6 +3196,8 @@ void fused_silu_mul_dq_quant_interface(
     torch::Tensor& scale,
     torch::Tensor const& input)
 {
+  DEBUG_TRACE_PARAMS(out, scale, input);
+  DEBUG_DUMP_PARAMS(out, scale, input);
   TORCH_CHECK(input.is_contiguous());
   TORCH_CHECK(scale.is_contiguous());
   TORCH_CHECK(out.is_contiguous());
@@ -3206,6 +3216,8 @@ void fused_silu_mul_dq_nomask_quant_nopack(
     c10::optional<double> _swiglu_limit,
     c10::optional<at::Tensor> weight)
 {
+  DEBUG_TRACE_PARAMS(out, out_scale, input, _swiglu_limit, weight);
+  DEBUG_DUMP_PARAMS(out, out_scale, input, _swiglu_limit, weight);
   TORCH_CHECK(input.is_contiguous());
   TORCH_CHECK(out.is_contiguous());
   TORCH_CHECK(out_scale.is_contiguous());

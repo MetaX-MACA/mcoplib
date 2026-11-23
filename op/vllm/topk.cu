@@ -11,7 +11,10 @@
 
 #ifndef USE_ROCM
   #include "persistent_topk.cuh"
+  #include "sampled_topk.cuh"
 #endif
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -38,7 +41,22 @@ void launch_persistent_topk(const torch::Tensor& logits,
   }
 
   constexpr size_t kFilteredTopKMinSmem = sizeof(int) * 2 * (7 * 1024) + 2048;
-  if (num_rows > 32 && max_smem_per_block >= kFilteredTopKMinSmem) {
+  // Allow static fallback storage in addition to the 128 KiB dynamic buffer.
+  if (num_rows > 64 &&
+      max_seq_len >= vllm::sampled_topk::kMinSampledLength<TopK> &&
+      max_smem_per_block >= 144 * 1024) {
+    auto kernel = vllm::sampled_topk::sampled_topk_kernel<TopK>;
+    constexpr size_t smem_size =
+        vllm::filtered_topk::FILTERED_TOPK_SMEM_DYNAMIC;
+    cudaError_t status = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+    STD_TORCH_CHECK(status == cudaSuccess,
+                    "sampled_topk smem failed: ", cudaGetErrorString(status));
+    kernel<<<num_rows, vllm::sampled_topk::kThreads, smem_size, stream>>>(
+        logits.const_data_ptr<float>(), lengths.const_data_ptr<int32_t>(),
+        output.mutable_data_ptr<int32_t>(), stride,
+        static_cast<int>(std::min(max_seq_len, logits.size(1))));
+  } else if (num_rows > 32 && max_smem_per_block >= kFilteredTopKMinSmem) {
     // 确保即使以后移植到更小显存的卡也能准确报错
     TORCH_CHECK(max_smem_per_block >= kFilteredTopKMinSmem,
                 "persistent_topk would oversubscribe and the FilteredTopK "
@@ -230,6 +248,8 @@ void launch_persistent_topk(const torch::Tensor& logits,
 void persistent_topk(const torch::Tensor& logits, const torch::Tensor& lengths,
                      torch::Tensor& output, torch::Tensor& workspace, int64_t k,
                      int64_t max_seq_len) {
+  DEBUG_TRACE_PARAMS(logits, lengths, output, workspace, k, max_seq_len);
+  DEBUG_DUMP_PARAMS(logits, lengths, output, workspace, k, max_seq_len);
 #ifndef USE_ROCM
   TORCH_CHECK(logits.is_cuda(), "logits must be CUDA tensor");
   TORCH_CHECK(lengths.is_cuda(), "lengths must be CUDA tensor");
@@ -318,6 +338,8 @@ void launch_stable_topk_gathered(
 #ifndef USE_ROCM
 void stable_topk_gathered(torch::Tensor gathered, torch::Tensor out,
                           int64_t topk) {
+  DEBUG_TRACE_PARAMS(gathered, out, topk);
+  DEBUG_DUMP_PARAMS(gathered, out, topk);
   const at::cuda::OptionalCUDAGuard device_guard(gathered.device());
   TORCH_CHECK(gathered.is_cuda(), "gathered must be a CUDA tensor");
   TORCH_CHECK(out.is_cuda(), "out must be a CUDA tensor");

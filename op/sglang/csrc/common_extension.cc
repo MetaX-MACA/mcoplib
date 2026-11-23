@@ -329,6 +329,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "dsv4_fused_q_indexer_rope_hadamard_quant(Tensor q_input, Tensor! q_fp8, Tensor weight, "
       "Tensor! weights_out, float weight_scale, Tensor freqs_cis, Tensor positions) -> ()");
   m.impl("dsv4_fused_q_indexer_rope_hadamard_quant", torch::kCUDA, &dsv4_fused_q_indexer_rope_hadamard_quant);
+  
+  m.def(
+      "deepseek_qk_rope(Tensor! q, Tensor!? k, Tensor freqs_cis, Tensor positions, bool inverse) -> ()");
+  m.impl("deepseek_qk_rope", torch::kCUDA, &deepseek_qk_rope);
 
   m.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "

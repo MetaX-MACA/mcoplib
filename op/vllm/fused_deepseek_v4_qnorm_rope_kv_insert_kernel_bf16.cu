@@ -23,6 +23,9 @@
 #ifndef FINAL_MASK
   #define FINAL_MASK 0xffffffffu
 #endif
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 namespace vllm {
 namespace deepseek_v4_fused_ops {
@@ -296,6 +299,8 @@ void fused_deepseek_v4_qnorm_rope_kv_rope_insert(
     torch::Tensor const& position_ids,   // [N] int64
     torch::Tensor const& cos_sin_cache,  // [max_pos, rope_dim] fp32
     double eps, int64_t cache_block_size) {
+  DEBUG_TRACE_PARAMS(q, kv, k_cache, slot_mapping, position_ids, cos_sin_cache, eps, cache_block_size);
+  DEBUG_DUMP_PARAMS(q, kv, k_cache, slot_mapping, position_ids, cos_sin_cache, eps, cache_block_size);
   TORCH_CHECK(q.is_cuda() && q.is_contiguous(), "q must be contiguous CUDA");
   TORCH_CHECK(kv.is_cuda() && kv.is_contiguous(), "kv must be contiguous CUDA");
   TORCH_CHECK(k_cache.is_cuda(), "k_cache must be CUDA");

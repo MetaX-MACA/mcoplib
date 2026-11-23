@@ -14,6 +14,9 @@
 #include "mmq.cuh"
 #include "moe.cuh"
 #include "moe_vec.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 // Q8 gemv
 template <typename scalar_t>
@@ -74,6 +77,8 @@ static void quantize_row_q8_1_cuda(const scalar_t* x, void* vy, const int kx,
 torch::Tensor ggml_dequantize(torch::Tensor W,  // quant weight
                               int64_t type, int64_t m, int64_t n,
                               std::optional<at::ScalarType> const& dtype) {
+  DEBUG_TRACE_PARAMS(W, type, m, n);
+  DEBUG_DUMP_PARAMS(W, type, m, n);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(W));
   auto dtype_ = dtype.value_or(torch::kFloat16);
   auto options = torch::TensorOptions().dtype(dtype_).device(W.device());
@@ -91,6 +96,8 @@ torch::Tensor ggml_dequantize(torch::Tensor W,  // quant weight
 torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W,  // quant weight
                                   torch::Tensor X,  // input
                                   int64_t type, int64_t row) {
+  DEBUG_TRACE_PARAMS(W, X, type, row);
+  DEBUG_DUMP_PARAMS(W, X, type, row);
   int col = X.sizes()[1];
   int vecs = X.sizes()[0];
   const int padded = (col + 512 - 1) / 512 * 512;
@@ -207,6 +214,8 @@ torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W,  // quant weight
 torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
                               torch::Tensor X,  // input
                               int64_t type, int64_t row) {
+  DEBUG_TRACE_PARAMS(W, X, type, row);
+  DEBUG_DUMP_PARAMS(W, X, type, row);
   int col = X.sizes()[1];
   int padded = (col + 512 - 1) / 512 * 512;
   int batch = X.sizes()[0];
@@ -282,6 +291,8 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
                           torch::Tensor expert_ids,
                           torch::Tensor num_tokens_post_padded, int64_t type,
                           int64_t row, int64_t top_k, int64_t tokens) {
+  DEBUG_TRACE_PARAMS(X, W, sorted_token_ids, expert_ids, num_tokens_post_padded, type, row, top_k, tokens);
+  DEBUG_DUMP_PARAMS(X, W, sorted_token_ids, expert_ids, num_tokens_post_padded, type, row, top_k, tokens);
   int col = X.sizes()[1];
   int padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
@@ -383,6 +394,8 @@ torch::Tensor ggml_moe_a8_vec(torch::Tensor X,  // input
                               torch::Tensor W,  // expert weights
                               torch::Tensor topk_ids, int64_t top_k,
                               int64_t type, int64_t row, int64_t tokens) {
+  DEBUG_TRACE_PARAMS(X, W, topk_ids, top_k, type, row, tokens);
+  DEBUG_DUMP_PARAMS(X, W, topk_ids, top_k, type, row, tokens);
   int col = X.sizes()[1];
   const int padded = (col + 512 - 1) / 512 * 512;
   const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
@@ -516,6 +529,8 @@ torch::Tensor ggml_moe_a8_vec(torch::Tensor X,  // input
 }
 
 int64_t ggml_moe_get_block_size(int64_t type) {
+  DEBUG_TRACE_PARAMS(type);
+  DEBUG_DUMP_PARAMS(type);
   switch (type) {
     case 2:
       return MOE_X_Q4_0;

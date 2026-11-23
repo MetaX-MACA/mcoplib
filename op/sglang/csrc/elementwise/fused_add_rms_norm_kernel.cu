@@ -16,6 +16,8 @@ limitations under the License.
 #include <ATen/cuda/CUDAContext.h>
 #include "utils.h"
 #include "norm.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 template<typename T>
 static __device__ __forceinline__ T float_to_dstT(float value) {
@@ -217,6 +219,8 @@ int launch_fused_add_rmsnorm(T* input, T* residual, T* weight, uint32_t batch_si
 
 void sgl_fused_add_rmsnorm(
     torch::Tensor input, torch::Tensor residual, torch::Tensor weight, double eps, bool enable_pdl) {
+  DEBUG_TRACE_PARAMS(input, residual, weight, eps, enable_pdl);
+  DEBUG_DUMP_PARAMS(input, residual, weight, eps, enable_pdl);
   CHECK_INPUT(input);
   CHECK_INPUT(residual);
   CHECK_INPUT(weight);

@@ -21,6 +21,8 @@
 #include "cuda_vec_utils.cuh"
 #include "dispatch_utils.h"
 #include "mcoplib_sgl_common.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 namespace vllm {
 
 template <typename scalar_t,
@@ -440,6 +442,8 @@ __global__ void silu_and_mul_scalar_kernel(
 void silu_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   const int d = input.size(-1) / 2;
   if (d == 1537){ //avoid Performance regression
     LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
@@ -519,6 +523,8 @@ void silu_and_mul(torch::Tensor& out,    // [..., d]
 void gelu_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_GATE_KERNEL(vllm::gelu_kernel, vllm::packed_gelu_kernel,
                                 true, false, 0.0f, 1.0f, 0.0f, false);
 }
@@ -526,6 +532,8 @@ void gelu_and_mul(torch::Tensor& out,    // [..., d]
 void gelu_tanh_and_mul(torch::Tensor& out,    // [..., d]
                        torch::Tensor& input)  // [..., 2 * d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_GATE_KERNEL(
       vllm::gelu_tanh_kernel, vllm::packed_gelu_tanh_kernel, true, false, 0.0f, 1.0f, 0.0f, false);
 }

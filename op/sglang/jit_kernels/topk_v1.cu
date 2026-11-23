@@ -1,6 +1,12 @@
-// Optimized topk_transform_kernel for MetaX C500/C280 (SM80, warp_size=64).
+// Optimized topk_transform_kernel for MetaX C500/C280 (warp_size=64).
+// Two histogram tiers are instantiated per supported TopK:
+//   1024 threads / 4096 bins / 4 float4 per thread (capacity 16384) -- default,
+//    256 threads / 2048 bins / 4 float4 per thread (capacity  4096) -- short rows.
+// The short tier is used when the row width scores.size(1) is <= 4096 and the
+// batch exceeds one wave of the default kernel (SM count * resident blocks).
+// Rows wider than 16384 keep the 2-pass radix path.
 //
-// Two algorithmic branches selected at launch time by smem budget:
+// Histogram versus long-row radix is selected by the row width scores.size(1):
 //
 //   A. histogram_4096 (single HBM pass, register-based): for seq_len <= 16384.
 //      Each thread loads 16 floats (4 float4) into registers, builds a 4096-bin
@@ -24,6 +30,7 @@
 #include <ATen/core/TensorBase.h>
 #include <ATen/core/TensorBody.h>
 #include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/macros/Macros.h>
 #include <c10/util/Exception.h>
 #include <cuda.h>
@@ -33,6 +40,8 @@
 #include <optional>
 
 #include "topk_v1_histogram_4096.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -59,6 +68,14 @@ constexpr size_t kLargeSmem = 2 * kLargeSmemInputSize * sizeof(int32_t);  // 56K
 // Threshold above which the 2-pass radix path runs (instead of histogram_4096).
 // histogram_4096 max capacity = kVecsPerThread * 4 * kBlockSize = 16384 floats.
 constexpr uint32_t kHist4096MaxLen = topk_v1_hist4096::kMaxLen;
+// Short tier: fixed 256-thread / 2048-bin / vecs-4 configuration. Its batch
+// crossover is computed at runtime from the occupancy of the default kernel.
+constexpr uint32_t kShortHistMaxLen = 4096;
+constexpr uint32_t kShortHistThreads = 256;
+constexpr uint32_t kShortHistBits = 11;
+static_assert(kShortHistMaxLen == kShortHistThreads *
+                  topk_v1_hist4096::kVecsPerThread * 4,
+              "short tier capacity mismatch");
 
 struct TopKTransformParams {
   const float* __restrict__ input;
@@ -78,6 +95,9 @@ struct TopKTransformParams {
 // threshold bin. The fp16 detour costs a few cycles but the much smaller
 // threshold-bin candidate set more than pays for it.
 __device__ __forceinline__ auto convert_to_uint8(float x) -> uint8_t {
+  const uint32_t raw = __float_as_uint(x);
+  if ((raw & 0x7FFFFFFFu) > 0x7F800000u) return 255;
+  if ((raw & 0x7FFFFFFFu) == 0) x = 0.0f;
   __half h = __float2half_rn(x);
   uint16_t bits = __half_as_ushort(h);
   uint16_t key = (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
@@ -85,8 +105,7 @@ __device__ __forceinline__ auto convert_to_uint8(float x) -> uint8_t {
 }
 
 __device__ __forceinline__ auto convert_to_uint32(float x) -> uint32_t {
-  uint32_t bits = __float_as_uint(x);
-  return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+  return topk_v1_hist4096::convert_to_uint32_v2(x);
 }
 
 __device__ __forceinline__ int32_t page_to_indices(
@@ -95,7 +114,7 @@ __device__ __forceinline__ int32_t page_to_indices(
   return (page_table[i >> page_bits] << page_bits) | (i & mask);
 }
 
-template<int TopK>
+template<int TopK, uint32_t BlockSize = kThreadsPerBlock>
 __device__ void naive_transform(
     const float* __restrict__ score,
     const int32_t* __restrict__ page_table,
@@ -104,7 +123,7 @@ __device__ void naive_transform(
     const uint32_t length,
     const uint32_t page_bits) {
   const auto tid = threadIdx.x;
-  for (uint32_t i = tid; i < TopK; i += kThreadsPerBlock) {
+  for (uint32_t i = tid; i < TopK; i += BlockSize) {
     if (i < length) {
       indices[i] = page_to_indices(page_table, i, page_bits);
       if (raw_indices != nullptr) raw_indices[i] = static_cast<int32_t>(i);
@@ -233,6 +252,13 @@ __device__ void radix_topk(
   __syncthreads();
 
   const auto threshold_bin = s_threshold_bin_id;
+  // A coarse FP16 bin can contain arbitrarily many distinct FP32 values.
+  // Never truncate it to the staging capacity before exact refinement.
+  if (s_histogram[threshold_bin] - s_histogram[threshold_bin + 1] > kStagingSize) {
+    __syncthreads();
+    topk_v1_hist4096::exact_radix_topk<TopK>(input, output, length, s_input_idx_flat);
+    return;
+  }
   remain_topk -= s_histogram[threshold_bin + 1];
   if (remain_topk == 0) {
     for (uint32_t idx = tx; idx < vec4_prefix; idx += BLOCK_SIZE) {
@@ -359,9 +385,12 @@ __device__ void radix_topk(
   }
 }
 
-template <uint32_t TopK, bool kUseHist4096, uint32_t kRadixStagingSize = kSmemInputSize>
-__global__ __launch_bounds__(kThreadsPerBlock)
+template <uint32_t TopK, bool kUseHist4096, uint32_t kRadixStagingSize = kSmemInputSize,
+          uint32_t BlockSize = kThreadsPerBlock, uint32_t HistBits = 12>
+__global__ __launch_bounds__(BlockSize)
     void topk_transform_kernel(const TopKTransformParams params) {
+  static_assert(kUseHist4096 || BlockSize == kThreadsPerBlock,
+                "long-row radix keeps its original 1024-thread configuration");
   const auto& [input, seq_lens, page_table, page_indices, raw_indices,
                input_stride, page_table_stride, page_bits] = params;
   const uint32_t work_id = blockIdx.x;
@@ -373,21 +402,22 @@ __global__ __launch_bounds__(kThreadsPerBlock)
   const auto raw_indices_ptr = raw_indices != nullptr ? raw_indices + work_id * TopK : nullptr;
 
   if (seq_len <= TopK) {
-    naive_transform<TopK>(score_ptr, page_ptr, indices_ptr, raw_indices_ptr, seq_len, page_bits);
+    naive_transform<TopK, BlockSize>(score_ptr, page_ptr, indices_ptr, raw_indices_ptr, seq_len, page_bits);
     return;
   }
 
-  // s_topk_indices holds the raw TopK indices (before page transform).
-  // For histogram_4096: output goes directly here. For radix: same.
+  // s_topk_indices holds the raw TopK indices (before page transform); both the
+  // histogram and the radix path write their result here.
   __shared__ int32_t s_topk_indices[TopK];
 
   if constexpr (kUseHist4096) {
-    // Single-pass register-based 4096-bin histogram TopK.
-    // Smem layout: histogram_4096 uses its own Smem struct (16KB histogram
-    // union 8KB tie_buffer + scalars). Reuse the dynamic smem region.
+    // Single-pass register-based histogram TopK: 4096 bins for the 1024-thread
+    // tier, 2048 bins for the 256-thread tier.
+    // Smem layout: SmemT<..> holds histogram union tie_buffer plus the scan
+    // scratch; reuse the dynamic smem region for it.
     extern __shared__ uint8_t s_dyn_raw[];
     void* hist_smem = static_cast<void*>(s_dyn_raw);
-    topk_v1_hist4096::histogram_4096_topk<TopK, 12>(
+    topk_v1_hist4096::histogram_4096_topk<TopK, BlockSize, HistBits>(
         score_ptr, s_topk_indices, seq_len, hist_smem);
   } else {
     radix_topk<TopK, kRadixStagingSize>(score_ptr, s_topk_indices, seq_len);
@@ -396,12 +426,30 @@ __global__ __launch_bounds__(kThreadsPerBlock)
 
   // Page transform.
   const auto tx = threadIdx.x;
-  for (uint32_t i = tx; i < TopK; i += kThreadsPerBlock) {
+  for (uint32_t i = tx; i < TopK; i += BlockSize) {
     indices_ptr[i] = page_to_indices(page_ptr, s_topk_indices[i], page_bits);
     if (raw_indices_ptr != nullptr) {
       raw_indices_ptr[i] = s_topk_indices[i];
     }
   }
+}
+
+// Process-wide device-attribute cache: every device in one module is the same
+// model, so a single query is enough. The first call must run with the target
+// device current; the interface CUDAGuard guarantees that (the original
+// implementation relied on the same assumption, just without caching).
+template <cudaDeviceAttr Attribute>
+int cached_device_attribute() {
+  static const int value = [] {
+    int device = 0;
+    TORCH_CHECK(cudaGetDevice(&device) == cudaSuccess, "get device failed");
+    int queried = 0;
+    const auto result = cudaDeviceGetAttribute(&queried, Attribute, device);
+    TORCH_CHECK(result == cudaSuccess, "device attribute query failed: ",
+                cudaGetErrorString(result));
+    return queried;
+  }();
+  return value;
 }
 
 template <auto* f, size_t max_dynamic_smem>
@@ -413,14 +461,47 @@ void setup_kernel_smem_once() {
   TORCH_CHECK(result == cudaSuccess, "set_up_kernel_once failed:", ::cudaGetErrorString(result));
 }
 
+// Rows that fit in one wave of the default 1024-thread kernel:
+// SM count * resident blocks per SM.
+template <uint32_t kTopK>
+int64_t default_histogram_capacity() {
+  static const int64_t capacity = [] {
+    constexpr size_t kDefaultDynamicSmem = sizeof(topk_v1_hist4096::SmemT<kTopK>);
+    setup_kernel_smem_once<topk_transform_kernel<kTopK, true>, kDefaultDynamicSmem>();
+    int resident_blocks = 0;
+    const auto result = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &resident_blocks, topk_transform_kernel<kTopK, true>,
+        kThreadsPerBlock, kDefaultDynamicSmem);
+    TORCH_CHECK(result == cudaSuccess, "default histogram occupancy query failed: ",
+                cudaGetErrorString(result));
+    const int sm_count = cached_device_attribute<cudaDevAttrMultiProcessorCount>();
+    TORCH_CHECK(sm_count > 0 && resident_blocks > 0,
+                "default histogram kernel has no resident capacity on this device");
+    return static_cast<int64_t>(sm_count) * resident_blocks;
+  }();
+  return capacity;
+}
+
 template <uint32_t kTopK>
 void launch_topk_transform(const TopKTransformParams& params, uint32_t B,
-                           bool use_hist4096, bool use_large_smem,
+                           bool use_hist4096, uint64_t max_seq_len, bool use_large_smem,
                            cudaStream_t stream) {
+  // Capacity of one wave of the actual default 1024-thread kernel.
+  const bool use_short_hist = use_hist4096 && max_seq_len <= kShortHistMaxLen &&
+      static_cast<int64_t>(B) > default_histogram_capacity<kTopK>();
   const auto grid  = dim3{B};
   const auto block = dim3{kThreadsPerBlock};
-  if (use_hist4096) {
-    constexpr size_t kHist4096Smem = 24 * 1024;  // 见下方"必须核对"
+  if (use_hist4096 && use_short_hist) {
+    constexpr size_t kShortHistSmem = sizeof(topk_v1_hist4096::SmemT<
+        kTopK, kShortHistThreads, kShortHistBits>);
+    setup_kernel_smem_once<topk_transform_kernel<kTopK, true, kSmemInputSize,
+        kShortHistThreads, kShortHistBits>, kShortHistSmem>();
+    topk_transform_kernel<kTopK, true, kSmemInputSize,
+        kShortHistThreads, kShortHistBits>
+        <<<grid, dim3{kShortHistThreads}, kShortHistSmem, stream>>>(params);
+  } else if (use_hist4096) {
+    constexpr size_t kHist4096Smem =
+        sizeof(topk_v1_hist4096::SmemT<kTopK>);
     setup_kernel_smem_once<topk_transform_kernel<kTopK, true>, kHist4096Smem>();
     topk_transform_kernel<kTopK, true><<<grid, block, kHist4096Smem, stream>>>(params);
   } else if (use_large_smem) {
@@ -443,6 +524,8 @@ void topk_transform_v1_interface(
     const at::Tensor& page_table,
     const int64_t page_size,
     std::optional<at::Tensor> raw_indices_opt) {
+  DEBUG_TRACE_PARAMS(scores, seq_lens, page_indices, page_table, page_size, raw_indices_opt);
+  DEBUG_DUMP_PARAMS(scores, seq_lens, page_indices, page_table, page_size, raw_indices_opt);
   CHECK_CUDA(scores);
   CHECK_CUDA(seq_lens);
   CHECK_CUDA(page_table);
@@ -451,6 +534,15 @@ void topk_transform_v1_interface(
     CHECK_CUDA(raw_indices_opt.value());
   }
 
+  const int device = scores.get_device();
+  TORCH_CHECK(seq_lens.get_device() == device && page_table.get_device() == device &&
+                  page_indices.get_device() == device,
+              "all input/output tensors must be on the scores device");
+  if (raw_indices_opt.has_value()) {
+    TORCH_CHECK(raw_indices_opt.value().get_device() == device,
+                "raw_indices must be on the scores device");
+  }
+  const c10::cuda::CUDAGuard device_guard(scores.device());
   const auto B = scores.size(0);
   TORCH_CHECK(scores.dim() == 2 && scores.stride(1) == 1, "scores must be 2D strided with stride(1)==1");
   TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.is_contiguous(), "seq_lens must be 1D contiguous");
@@ -459,13 +551,13 @@ void topk_transform_v1_interface(
   TORCH_CHECK(page_table.size(0) == B, "page_table batch mismatch");
   TORCH_CHECK(page_indices.dim() == 2 && page_indices.is_contiguous(), "page_indices must be 2D contiguous");
   TORCH_CHECK(page_indices.size(0) == B, "page_indices batch mismatch");
-  TORCH_CHECK(page_indices.size(1) == 512 || page_indices.size(1) == 1024, "page_indices.size(1) must equal TopK (512)");
+  TORCH_CHECK(page_indices.size(1) == 512 || page_indices.size(1) == 1024, "page_indices.size(1) must be 512 or 1024");
   const auto topk = page_indices.size(1);
   int32_t* raw_indices_ptr = nullptr;
   if (raw_indices_opt.has_value()) {
     const auto& raw = raw_indices_opt.value();
     TORCH_CHECK(raw.dim() == 2 && raw.is_contiguous(), "raw_indices must be 2D contiguous");
-    TORCH_CHECK(raw.size(0) == B && (raw.size(1) == 512 || raw.size(1) == 1024 ), "raw_indices shape mismatch");
+    TORCH_CHECK(raw.size(0) == B && raw.size(1) == topk, "raw_indices shape mismatch");
     raw_indices_ptr = raw.data_ptr<int32_t>();
   }
 
@@ -485,29 +577,17 @@ void topk_transform_v1_interface(
       .page_bits = page_bits,
   };
 
-  const auto stream = at::cuda::getCurrentCUDAStream().stream();
-  const auto grid = dim3{static_cast<uint32_t>(B)};
-  const auto block = dim3{kThreadsPerBlock};
+  const auto stream = at::cuda::getCurrentCUDAStream(device).stream();
+  if (B == 0) return;
 
-  
   cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
   const auto capture_query = cudaStreamIsCapturing(stream, &capture_status);
   TORCH_CHECK(capture_query == cudaSuccess,
               "failed to query CUDA stream capture status: ",
               ::cudaGetErrorString(capture_query));
 
-  bool use_hist4096;
-  if (capture_status != cudaStreamCaptureStatusNone) {
-    use_hist4096 = static_cast<uint64_t>(scores.size(1)) <= kHist4096MaxLen;
-  } else {
-    int32_t max_seq_len_host = 0;
-    auto seq_lens_cpu = seq_lens.cpu();
-    const auto* seq_lens_ptr = seq_lens_cpu.data_ptr<int32_t>();
-    for (int64_t i = 0; i < B; ++i) {
-      if (seq_lens_ptr[i] > max_seq_len_host) max_seq_len_host = seq_lens_ptr[i];
-    }
-    use_hist4096 = static_cast<uint32_t>(max_seq_len_host) <= kHist4096MaxLen;
-  }
+  const auto max_seq_len = static_cast<uint64_t>(scores.size(1));
+  const bool use_hist4096 = max_seq_len <= kHist4096MaxLen;
 
   // SMEM-size branching for the radix path (seq_len > 16384):
   //   - 64K-smem chips (C500/C280): dynamic smem capped at ~32KB by MACA
@@ -517,39 +597,21 @@ void topk_transform_v1_interface(
   //     (kFilteredTopKMinSmem = sizeof(int)*2*7K + 2048 in op/vllm/topk.cu:38).
   //     A larger staging buffer reduces threshold-bin candidate drops when the
   //     coarse FP16 bin is dense, and improves L2 reuse for pass 2.
-  static int max_smem_per_block = 0;
-  if (max_smem_per_block == 0) {
-    int device;
-    cudaGetDevice(&device);
-    cudaDeviceGetAttribute(&max_smem_per_block,
-                           cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+  // This legacy capability check only applies to the long-row radix path.
+  // It never selects between the two histogram tiers.
+  bool use_large_smem = false;
+  if (!use_hist4096) {
+    const int max_smem_per_block =
+        cached_device_attribute<cudaDevAttrMaxSharedMemoryPerBlockOptin>();
+    constexpr int kLargeSmemThreshold = 96 * 1024;
+    use_large_smem = max_smem_per_block >= kLargeSmemThreshold;
   }
-  // Threshold: 96KB optin smem clearly distinguishes 128K-smem chips from
-  // 64K-smem chips (C500/C280 optin cap is 64KB).
-  constexpr int kLargeSmemThreshold = 96 * 1024;
-  const bool use_large_smem = (max_smem_per_block >= kLargeSmemThreshold);
   switch (topk) {
-    case 512:  launch_topk_transform<512>(params, B, use_hist4096, use_large_smem, stream); break;
-    case 1024: launch_topk_transform<1024>(params, B, use_hist4096, use_large_smem, stream); break;
+    case 512:  launch_topk_transform<512>(params, B, use_hist4096, max_seq_len, use_large_smem, stream); break;
+    case 1024: launch_topk_transform<1024>(params, B, use_hist4096, max_seq_len, use_large_smem, stream); break;
     default:
     TORCH_CHECK(false , "topk_transform_v1_interface not support this topk");
   }
-  // if (use_hist4096) {
-  //   // histogram_4096 Smem: 16KB histogram (union 8KB tie_buffer) + 4KB scan_buf
-  //   // + scalars (counter_gt/eq, match, warp_sum[16]) under alignas(128) padding.
-  //   // 24KB dynamic smem covers the struct with headroom.
-  //   constexpr size_t kHist4096Smem = 24 * 1024;
-  //   setup_kernel_smem_once<topk_transform_kernel<true>, kHist4096Smem>();
-  //   topk_transform_kernel<true><<<grid, block, kHist4096Smem, stream>>>(params);
-  // } else if (use_large_smem) {
-  //   // 128K-smem chip: 56KB dynamic staging (7168 entries per buffer).
-  //   setup_kernel_smem_once<topk_transform_kernel<false, kLargeSmemInputSize>, kLargeSmem>();
-  //   topk_transform_kernel<false, kLargeSmemInputSize><<<grid, block, kLargeSmem, stream>>>(params);
-  // } else {
-  //   // 64K-smem chip (C500/C280): 32KB dynamic staging (4096 entries per buffer).
-  //   setup_kernel_smem_once<topk_transform_kernel<false, kSmemInputSize>, kSmem>();
-  //   topk_transform_kernel<false, kSmemInputSize><<<grid, block, kSmem, stream>>>(params);
-  // }
   const auto result = cudaGetLastError();
   TORCH_CHECK(result == cudaSuccess, "topk_transform_v1 kernel failed:", ::cudaGetErrorString(result));
 }

@@ -3,6 +3,8 @@
 #include <torch/all.h>
 
 #include <cfloat>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 // Kimi K2 specific constants
 static constexpr int WARP_SIZE = 32;
@@ -264,6 +266,8 @@ std::vector<at::Tensor> kimi_k2_moe_fused_gate(
     bool renormalize,
     double routed_scaling_factor,
     bool apply_routed_scaling_factor_on_output) {
+  DEBUG_TRACE_PARAMS(input, bias, topk, renormalize, routed_scaling_factor, apply_routed_scaling_factor_on_output);
+  DEBUG_DUMP_PARAMS(input, bias, topk, renormalize, routed_scaling_factor, apply_routed_scaling_factor_on_output);
   int64_t num_rows = input.size(0);
   int32_t num_experts = input.size(1);
 

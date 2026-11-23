@@ -24,6 +24,9 @@
 #include "cuda_compat.h"
 #include "dispatch_utils.h"
 #include "type_convert.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 #include <cstdint>
 #include <cuda_bf16.h>
@@ -420,6 +423,8 @@ void fused_qk_norm_rope(
     bool is_neox,                  // Whether RoPE is applied in Neox style
     torch::Tensor& position_ids    // Position IDs for RoPE [num_tokens]
 ) {
+  DEBUG_TRACE_PARAMS(qkv, num_heads_q, num_heads_k, num_heads_v, head_dim, eps, q_weight, k_weight, cos_sin_cache, is_neox, position_ids);
+  DEBUG_DUMP_PARAMS(qkv, num_heads_q, num_heads_k, num_heads_v, head_dim, eps, q_weight, k_weight, cos_sin_cache, is_neox, position_ids);
   // Input validation
   CHECK_INPUT(qkv);
   CHECK_INPUT(position_ids);
@@ -1081,6 +1086,8 @@ step5_fused_qk_norm_rope(
     const std::optional<torch::Tensor>& q_out_opt,
     const std::optional<torch::Tensor>& k_out_opt,
     const std::optional<torch::Tensor>& v_out_opt) {
+  DEBUG_TRACE_PARAMS(qkv, q_weight_in, k_weight_in, cos, sin, positions_in, num_q_heads, num_kv_heads, head_dim, rotary_pairs, eps, norm_weight_bias, q_out_opt, k_out_opt, v_out_opt);
+  DEBUG_DUMP_PARAMS(qkv, q_weight_in, k_weight_in, cos, sin, positions_in, num_q_heads, num_kv_heads, head_dim, rotary_pairs, eps, norm_weight_bias, q_out_opt, k_out_opt, v_out_opt);
   using namespace step5_fused_qk_norm_rope_impl;
 
   // ── output contract: all three or none ───────────────────────────────────

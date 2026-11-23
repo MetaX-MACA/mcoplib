@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include "utils.h"
 #include "moe_step4_weighted_topk_gather.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 template <int VPT>
 struct BytesToType;
@@ -163,6 +165,9 @@ void step4_weighted_topk_gather(
     at::Tensor output               // [T, H]
 )
 {
+    DEBUG_TRACE_PARAMS(input, router_weight, output);
+    DEBUG_DUMP_PARAMS(input, router_weight, output);
+
     TORCH_CHECK(input.is_cuda(), "input must be a CUDA tensor");
     TORCH_CHECK(router_weight.is_cuda(), "router_weight must be a CUDA tensor");
     TORCH_CHECK(output.is_cuda(), "output must be a CUDA tensor");

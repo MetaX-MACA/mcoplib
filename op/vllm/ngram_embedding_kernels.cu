@@ -13,6 +13,8 @@
 #include "ops.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm::ngram_embedding {
 
@@ -73,6 +75,8 @@ void ngram_compute_n_gram_ids(
     torch::Tensor& exclusive_req_len_sums,
     torch::Tensor& ne_token_table, torch::Tensor& row_indices,
     torch::Tensor& column_starts, torch::Tensor& n_gram_ids) {
+  DEBUG_TRACE_PARAMS(ne_n, ne_k, ne_weights, ne_mods, exclusive_ne_embedder_size_sums, exclusive_req_len_sums, ne_token_table, row_indices, column_starts, n_gram_ids);
+  DEBUG_DUMP_PARAMS(ne_n, ne_k, ne_weights, ne_mods, exclusive_ne_embedder_size_sums, exclusive_req_len_sums, ne_token_table, row_indices, column_starts, n_gram_ids);
   const int batch_size = static_cast<int>(exclusive_req_len_sums.size(0) - 1);
   const int max_context_len = static_cast<int>(ne_token_table.size(1));
   const int num_configs = (static_cast<int>(ne_n) - 1) * static_cast<int>(ne_k);

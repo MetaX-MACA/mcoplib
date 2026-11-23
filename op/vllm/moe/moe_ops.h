@@ -5,18 +5,20 @@
 #include <optional>
 #include <torch/all.h>
 
-void topk_softmax(torch::Tensor& topk_weights, torch::Tensor& topk_indices,
-                  torch::Tensor& token_expert_indices,
-                  torch::Tensor& gating_output, bool renormalize,
-                  std::optional<torch::Tensor> bias,
-                  std::optional<torch::Tensor> is_padding);
+void topk_softmax(torch::stable::Tensor& topk_weights,
+                  torch::stable::Tensor& topk_indices,
+                  torch::stable::Tensor& token_expert_indices,
+                  torch::stable::Tensor& gating_output, bool renormalize,
+                  std::optional<torch::stable::Tensor> bias,
+                  std::optional<torch::stable::Tensor> is_padding);
 
-void topk_sigmoid(torch::Tensor& topk_weights, torch::Tensor& topk_indices,
-                  torch::Tensor& token_expert_indices,
-                  torch::Tensor& gating_output, bool renormalize,
-                  std::optional<torch::Tensor> bias,
+void topk_sigmoid(torch::stable::Tensor& topk_weights,
+                  torch::stable::Tensor& topk_indices,
+                  torch::stable::Tensor& token_expert_indices,
+                  torch::stable::Tensor& gating_output, bool renormalize,
+                  std::optional<torch::stable::Tensor> bias,
                   double routed_scaling_factor,
-                  std::optional<torch::Tensor> is_padding);
+                  std::optional<torch::stable::Tensor> is_padding);
 
 void topk_softplus_sqrt(torch::Tensor& topk_weights,
                         torch::Tensor& topk_indices,
@@ -35,10 +37,12 @@ void moe_sum(torch::stable::Tensor& input, torch::stable::Tensor& output,
              std::optional<torch::stable::Tensor> expert_map);
 
 void moe_align_block_size(torch::Tensor topk_ids, int64_t num_experts,
-                          int64_t block_size, torch::Tensor sorted_token_ids,
+                          int64_t block_size,
+                          torch::Tensor sorted_token_ids,
                           torch::Tensor experts_ids,
                           torch::Tensor num_tokens_post_pad,
-                          std::optional<torch::Tensor> maybe_expert_map);
+                          std::optional<torch::Tensor> maybe_expert_map,
+                          std::optional<torch::Tensor> scatter_idx);
 
 // void fused_moe_kernel(const torch::Tensor& A, const torch::Tensor& B,
 //                       const torch::Tensor& C, const torch::Tensor& topk_weights,
@@ -89,3 +93,11 @@ void dsv3_router_gemm(torch::Tensor& output,
                       const torch::Tensor& mat_a,
                       const torch::Tensor& mat_b);
 #endif
+
+void fused_globalize_align_block_size(
+    torch::stable::Tensor topk_idx, torch::stable::Tensor psum,
+    int64_t rank_expert_offset, int64_t global_num_experts,
+    int64_t local_num_experts, int64_t block_size,
+    torch::stable::Tensor sorted_ids, torch::stable::Tensor expert_ids,
+    torch::stable::Tensor num_tokens_post_pad,
+    std::optional<torch::stable::Tensor> scatter_idx);

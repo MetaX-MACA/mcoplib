@@ -30,6 +30,8 @@
 #include <cuda_runtime.h>
 
 #include <stdexcept>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -116,6 +118,8 @@ void dsv3_router_gemm(
     torch::Tensor const& mat_a,  // [num_tokens, hidden_dim]
     torch::Tensor const& mat_b   // [num_experts, hidden_dim]
 ) {
+  DEBUG_TRACE_PARAMS(output, mat_a, mat_b);
+  DEBUG_DUMP_PARAMS(output, mat_a, mat_b);
   TORCH_CHECK(output.dim() == 2 && mat_a.dim() == 2 && mat_b.dim() == 2);
 
   const int num_tokens = mat_a.size(0);

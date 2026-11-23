@@ -44,6 +44,8 @@ limitations under the License.
 #include <torch/all.h>
 
 #include <cstdint>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace sgl_gemma_qknorm_rope {
 
@@ -222,6 +224,8 @@ void fused_gemma_qknorm_rope(
     int64_t cnt3,
     int64_t num_groups,
     double eps) {
+  DEBUG_TRACE_PARAMS(qkv, w0, w1, w2, w3, cos_sin_cache, positions, off0, cnt0, off1, cnt1, off2, cnt2, off3, cnt3, num_groups, eps);
+  DEBUG_DUMP_PARAMS(qkv, w0, w1, w2, w3, cos_sin_cache, positions, off0, cnt0, off1, cnt1, off2, cnt2, off3, cnt3, num_groups, eps);
   using namespace sgl_gemma_qknorm_rope;
   TORCH_CHECK(qkv.is_cuda(), "qkv must be a CUDA tensor");
   TORCH_CHECK(qkv.dim() == 2, "qkv must be 2D [num_tokens, total_heads*head_dim]");

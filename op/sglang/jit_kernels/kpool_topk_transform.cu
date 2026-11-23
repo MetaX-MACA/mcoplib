@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -901,6 +903,8 @@ void kpool_topk_transform_interface(
     std::optional<at::Tensor> row_starts_opt,
     std::optional<at::Tensor> seq_lens_opt,
     std::optional<at::Tensor> page_table_row_index_opt) {
+  DEBUG_TRACE_PARAMS(score, lengths, output, pool_size, page_table_opt, topk_indices_offset_opt, row_starts_opt, seq_lens_opt, page_table_row_index_opt);
+  DEBUG_DUMP_PARAMS(score, lengths, output, pool_size, page_table_opt, topk_indices_offset_opt, row_starts_opt, seq_lens_opt, page_table_row_index_opt);
   TORCH_CHECK(score.is_cuda(), "score must be a CUDA tensor");
   const at::Device device = score.device();
   TORCH_CHECK(score.scalar_type() == at::ScalarType::Float, "score must have dtype float32");

@@ -14,6 +14,8 @@
 #include "async_util.cuh"
 #include "cuda_vec_utils.cuh"
 #include "dispatch_utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm {
 
@@ -598,6 +600,8 @@ __global__ void silu_and_mul_clamp_scalar_kernel(
 void silu_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   const int d = input.size(-1) / 2;
   if (d == 1537){ //avoid Performance regression
     LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
@@ -680,6 +684,8 @@ void silu_and_mul_clamp(torch::Tensor& out,
                         double alpha /* = 1.0 */,
                         double beta /* = 0.0 */,
                         bool step4 /* = false */) {
+  DEBUG_TRACE_PARAMS(out, input, limit, alpha, beta, step4);
+  DEBUG_DUMP_PARAMS(out, input, limit, alpha, beta, step4);
   const int d = input.size(-1) / 2;
   const int64_t num_tokens = input.numel() / input.size(-1);
   if (num_tokens == 0 || d == 0) {
@@ -782,6 +788,8 @@ void silu_and_mul_clamp(torch::Tensor& out,
 void mul_and_silu(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   // The difference between mul_and_silu and silu_and_mul is that mul_and_silu
   // applies the silu to the latter half of the input.
   LAUNCH_ACTIVATION_GATE_KERNEL(vllm::silu_kernel, vllm::packed_silu_kernel,
@@ -791,6 +799,8 @@ void mul_and_silu(torch::Tensor& out,    // [..., d]
 void gelu_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., 2 * d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_GATE_KERNEL(vllm::gelu_kernel, vllm::packed_gelu_kernel,
                                 true, false, 0.0f, 1.0f, 0.0f, false);
 }
@@ -798,6 +808,8 @@ void gelu_and_mul(torch::Tensor& out,    // [..., d]
 void gelu_tanh_and_mul(torch::Tensor& out,    // [..., d]
                        torch::Tensor& input)  // [..., 2 * d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_GATE_KERNEL(
       vllm::gelu_tanh_kernel, vllm::packed_gelu_tanh_kernel, true, false, 0.0f, 1.0f, 0.0f, false);
 }
@@ -1487,12 +1499,16 @@ __global__ void masked_activation_kernel(
 void fatrelu_and_mul(torch::Tensor& out,    // [..., d],
                      torch::Tensor& input,  // [..., 2 * d]
                      double threshold) {
+  DEBUG_TRACE_PARAMS(out, input, threshold);
+  DEBUG_DUMP_PARAMS(out, input, threshold);
   LAUNCH_ACTIVATION_GATE_KERNEL_WITH_PARAM(
       vllm::fatrelu_kernel, vllm::packed_fatrelu_kernel, threshold);
 }
 void swigluoai_and_mul(torch::Tensor& out,    // [..., d]
                        torch::Tensor& input,  // [..., 2 * d]
                        double alpha, double limit) {
+  DEBUG_TRACE_PARAMS(out, input, alpha, limit);
+  DEBUG_DUMP_PARAMS(out, input, alpha, limit);
   LAUNCH_SIGLUOAI_AND_MUL(vllm::swigluoai_and_mul, alpha, limit);
 }
 
@@ -1501,6 +1517,8 @@ void swigluoai_and_mul(torch::Tensor& out,    // [..., d]
 void situ_and_mul(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input,  // [..., 2 * d]
                   double beta, double linear_beta) {
+  DEBUG_TRACE_PARAMS(out, input, beta, linear_beta);
+  DEBUG_DUMP_PARAMS(out, input, beta, linear_beta);
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   if (num_tokens == 0) {
@@ -1522,6 +1540,8 @@ void masked_situ_and_mul(torch::Tensor& out,    // [E, T, d]
                          torch::Tensor& input,  // [E, T, 2 * d]
                          const torch::Tensor& expert_num_tokens,
                          double beta, double linear_beta) {
+  DEBUG_TRACE_PARAMS(out, input, expert_num_tokens, beta, linear_beta);
+  DEBUG_DUMP_PARAMS(out, input, expert_num_tokens, beta, linear_beta);
   TORCH_CHECK(out.dim() == 3 && input.dim() == 3 &&
                   out.size(0) == input.size(0) &&
                   out.size(1) == input.size(1) &&
@@ -1572,6 +1592,8 @@ void masked_moe_activation(
     const torch::Tensor& valid_token_counts,
     const std::string& activation, double clamp_limit, double alpha,
     double beta, double situ_beta, double situ_linear_beta) {
+  DEBUG_TRACE_PARAMS(out, input, valid_token_counts, activation, clamp_limit, alpha, beta, situ_beta, situ_linear_beta);
+  DEBUG_DUMP_PARAMS(out, input, valid_token_counts, activation, clamp_limit, alpha, beta, situ_beta, situ_linear_beta);
   const bool batched_experts = input.dim() == 3;
   const int num_experts = batched_experts ? input.size(0) : 1;
   const int max_num_tokens = batched_experts ? input.size(1) : input.size(0);
@@ -1665,6 +1687,8 @@ void situ_and_mul_quant(torch::Tensor& out,    // [..., d]  (fp8)
                         double beta, double linear_beta, int64_t group_size,
                         std::optional<torch::Tensor> num_valid_tokens,
                         int64_t topk) {
+  DEBUG_TRACE_PARAMS(out, scale, input, beta, linear_beta, group_size, num_valid_tokens, topk);
+  DEBUG_DUMP_PARAMS(out, scale, input, beta, linear_beta, group_size, num_valid_tokens, topk);
   TORCH_CHECK(
       out.scalar_type() == torch::ScalarType::Float8_e4m3fn ||
           out.scalar_type() == torch::ScalarType::Float8_e4m3fnuz,
@@ -1892,23 +1916,31 @@ __device__ __forceinline__ T relu_squared_kernel(const T& x) {
 void gelu_new(torch::Tensor& out,    // [..., d]
               torch::Tensor& input)  // [..., d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_KERNEL(vllm::gelu_new_kernel);
 }
 
 void gelu_fast(torch::Tensor& out,    // [..., d]
                torch::Tensor& input)  // [..., d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_KERNEL(vllm::gelu_fast_kernel);
 }
 
 void gelu_quick(torch::Tensor& out,    // [..., d]
                 torch::Tensor& input)  // [..., d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_KERNEL(vllm::gelu_quick_kernel);
 }
 
 void relu_squared(torch::Tensor& out,    // [..., d]
                   torch::Tensor& input)  // [..., d]
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
   LAUNCH_ACTIVATION_KERNEL(vllm::relu_squared_kernel);
 }

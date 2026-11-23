@@ -5,6 +5,7 @@
 #include <cmath>
 #include "core/math.hpp"
 #include "../cuda_compat.h"
+#include "cuda_vec_utils.cuh"
 #include "dispatch_utils.h"
 
 #include "quantization/w8a8/fp8/common.cuh"
@@ -12,6 +13,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm {
 
@@ -27,7 +30,7 @@ template <typename scalar_t, scalar_t (*ACT_FN)(const scalar_t&),
 __global__ void act_and_mul_quant_kernel(
     fp8_type* __restrict__ out,          // [..., d]
     const scalar_t* __restrict__ input,  // [..., 2, d]
-    const float* scale, const int d) {
+    const float* scale, const int d, const bool vectorize) {
   const int32_t blocks_per_token = gridDim.y;
 
   const int32_t elems_per_128bit_load = (128 / 8) / sizeof(scalar_t);
@@ -48,9 +51,12 @@ __global__ void act_and_mul_quant_kernel(
   const scalar_t* __restrict__ y_ptr = input + token_idx * 2 * d + d;
   fp8_type* __restrict__ out_ptr = out + token_idx * d;
 
-  // 128-bit vectorized code
-  const int32_t vec_loop_end =
-      round_to_previous_multiple_of(elems_per_128bit_load, block_end);
+  // 128-bit vectorized code, when d and the data pointers allow 16-byte
+  // loads and 8-byte stores on every row; otherwise the cleanup loop below
+  // handles the whole block.
+  const int32_t vec_loop_end = vectorize ? round_to_previous_multiple_of(
+                                               block_end, elems_per_128bit_load)
+                                         : block_start;
   const int32_t vec_end_idx = vec_loop_end / elems_per_128bit_load;
   const int32_t vec_start_idx = block_start / elems_per_128bit_load;
 
@@ -910,29 +916,38 @@ __global__ void silu_mul_swiglustep_quant_deep_gemm_kernel(
 
 }  // namespace vllm
 
+
+
 // Launch activation, gating, and quantize kernel.
-#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL)                               \
-  int d = input.size(-1) / 2;                                               \
-  int64_t num_tokens = input.numel() / input.size(-1);                      \
-  dim3 grid(num_tokens, num_tokens > 16 ? num_tokens > 32 ? 1 : 2 : 4);     \
-  dim3 block(std::min(d, 512));                                             \
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));         \
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();             \
-  VLLM_DISPATCH_FLOATING_TYPES(                                             \
-      input.scalar_type(), "act_and_mul_kernel", [&] {                      \
-        VLLM_DISPATCH_FP8_TYPES(                                            \
-            out.scalar_type(), "fused_add_rms_norm_kernel_fp8_type", [&] {  \
-              vllm::act_and_mul_quant_kernel<scalar_t, KERNEL<scalar_t>,    \
-                                             fp8_t>                         \
-                  <<<grid, block, 0, stream>>>(out.data_ptr<fp8_t>(),       \
-                                               input.data_ptr<scalar_t>(),  \
-                                               scale.data_ptr<float>(), d); \
-            });                                                             \
+#define LAUNCH_ACTIVATION_GATE_KERNEL(KERNEL)                                 \
+  int d = input.size(-1) / 2;                                                 \
+  int64_t num_tokens = input.numel() / input.size(-1);                        \
+  dim3 grid(num_tokens, num_tokens > 16 ? num_tokens > 32 ? 1 : 2 : 4);       \
+  dim3 block(std::min(d, 512));                                               \
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));           \
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();               \
+  VLLM_DISPATCH_FLOATING_TYPES(                                               \
+      input.scalar_type(), "act_and_mul_kernel", [&] {                        \
+        VLLM_STABLE_DISPATCH_FP8_TYPES(                                       \
+            out.scalar_type(), "act_and_mul_quant_kernel_fp8_type", [&] {     \
+              const scalar_t* in_ptr = input.const_data_ptr<scalar_t>();      \
+              fp8_t* out_ptr = out.mutable_data_ptr<fp8_t>();                 \
+              const bool vectorize = d % (16 / sizeof(scalar_t)) == 0 &&      \
+                                     vllm::is_16byte_aligned(in_ptr) &&       \
+                                     vllm::is_16byte_aligned(out_ptr);        \
+              vllm::act_and_mul_quant_kernel<scalar_t, KERNEL<scalar_t>,      \
+                                             fp8_t>                           \
+                  <<<grid, block, 0, stream>>>(out_ptr, in_ptr,               \
+                                               scale.const_data_ptr<float>(), \
+                                               d, vectorize);                 \
+            });                                                               \
       });
 
 void silu_and_mul_quant(torch::Tensor& out,    // [..., d]
                         torch::Tensor& input,  // [..., 2 * d]
                         torch::Tensor& scale) {
+  DEBUG_TRACE_PARAMS(out, input, scale);
+  DEBUG_DUMP_PARAMS(out, input, scale);
   TORCH_CHECK(out.dtype() == torch::kFloat8_e4m3fn ||
               out.dtype() == torch::kFloat8_e4m3fnuz);
   TORCH_CHECK(input.dtype() == torch::kFloat16 ||
@@ -947,6 +962,8 @@ void persistent_masked_m_silu_mul_quant(
     torch::Tensor& y_q,                      // (E, T, H) [OUT]
     torch::Tensor& y_s,  // (E, T, H//group_size) [OUT]
     bool cast_scale_ue8m0) {
+  DEBUG_TRACE_PARAMS(input, tokens_per_expert, y_q, y_s, cast_scale_ue8m0);
+  DEBUG_DUMP_PARAMS(input, tokens_per_expert, y_q, y_s, cast_scale_ue8m0);
 #ifndef USE_ROCM
 
   // This kernel currently only supports H % 128 == 0 and assumes a
@@ -1088,6 +1105,8 @@ void persistent_masked_m_swiglu_mul_quant(
     torch::Tensor& y_s,  // (E, T, H//group_size) [OUT]
     const torch::Tensor& limit,  // scalar tensor (bf16 or fp32)
     bool cast_scale_ue8m0) {
+  DEBUG_TRACE_PARAMS(input, tokens_per_expert, y_q, y_s, limit, cast_scale_ue8m0);
+  DEBUG_DUMP_PARAMS(input, tokens_per_expert, y_q, y_s, limit, cast_scale_ue8m0);
 #ifndef USE_ROCM
 
   // This kernel currently only supports H % 128 == 0 and assumes a

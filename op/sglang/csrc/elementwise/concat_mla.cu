@@ -3,6 +3,8 @@
 #include <cuda_runtime.h>
 
 #include "pytorch_extension_utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 constexpr int NUM_LOCAL_HEADS = 128;
 constexpr int QK_NOPE_HEAD_DIM = 128;
@@ -85,6 +87,8 @@ inline void check_tensor(const at::Tensor& t, int64_t shape0, int64_t shape1, in
 }
 
 void concat_mla_k(at::Tensor k, at::Tensor k_nope, at::Tensor k_rope) {
+  DEBUG_TRACE_PARAMS(k, k_nope, k_rope);
+  DEBUG_DUMP_PARAMS(k, k_nope, k_rope);
   const int num_tokens = k.size(0);
 
   check_tensor(k, num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM, at::kBFloat16);
@@ -96,9 +100,12 @@ void concat_mla_k(at::Tensor k, at::Tensor k_nope, at::Tensor k_rope) {
 
   const auto stream = at::cuda::getCurrentCUDAStream().stream();
 
-  constexpr int num_warps_per_block = 32;
-  const int grid_size = ceil_div(num_tokens * NUM_HEAD_CHUNKS, num_warps_per_block);
-  const int block_size = num_warps_per_block * 32;
+  const int warps_per_block = 
+    (num_tokens == 1 || num_tokens == 64) ? 2 : 32;
+
+  const int total_warps = num_tokens * NUM_HEAD_CHUNKS;
+  const int grid_size = ceil_div(total_warps, warps_per_block);
+  const int block_size = warps_per_block * 32;
 
   concat_mla_k_kernel<<<grid_size, block_size, 0, stream>>>(
       reinterpret_cast<nv_bfloat16*>(k.data_ptr()),
@@ -175,6 +182,54 @@ __global__ void concat_mla_absorb_q_kernel(
   }
 }
 
+// 小 shape（num_items <= 8192）专用：老 kernel 此时驻留 warp 数不足，DRAM 延迟无法掩盖。
+// 1 个 64-lane warp 搬 items_per_warp 个 head：
+//   a 段逐 item：64 lane x int4 = 1024B 连续读写
+//   b 段拼一条指令：每 16 lane 搬 1 个 head 的 64 维（int2），load 最先发出与 a 重叠
+__global__ void __launch_bounds__(1024) concat_mla_absorb_q_kernel_small(
+    const int4* __restrict__ a,
+    const int4* __restrict__ b,
+    int4* __restrict__ out,
+    const int num_items,
+    const int items_per_warp,
+    const int a_vec_stride_1,    // a.stride(1) / 8
+    const int b_vec_stride_1,    // b.stride(1) / 8
+    const int out_vec_stride_1) {  // out.stride(1) / 8
+  const int lane_id = threadIdx.x & 63;  // MACA warp = 64 lane
+  const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 6;
+  const int item_base = warp_id * items_per_warp;
+
+  if (item_base >= num_items) {
+    return;
+  }
+
+  // b 段 load（最先发出，与 a 段 load 重叠飞行）
+  const int b_off = lane_id >> 4;  // warp 内第几个 head
+  const int b_col = lane_id & 15;  // head 内第几个 int2
+  const int b_item = item_base + b_off;
+  const bool b_valid = b_off < items_per_warp && b_item < num_items;
+  int2 b_buf = make_int2(0, 0);
+  if (b_valid) {
+    // stride 传入为 int4 单位，int2 单位 = 2x；a 段 64 int4 = 128 int2
+    b_buf = reinterpret_cast<const int2*>(b)[(int64_t)b_item * b_vec_stride_1 * 2 + b_col];
+  }
+
+  // a 段逐 item
+  for (int k = 0; k < items_per_warp; ++k) {
+    const int item = item_base + k;
+    if (item >= num_items) {
+      break;
+    }
+    const int4 a_buf = a[item * a_vec_stride_1 + lane_id];
+    out[item * out_vec_stride_1 + lane_id] = a_buf;
+  }
+
+  // b 段 store
+  if (b_valid) {
+    reinterpret_cast<int2*>(out)[(int64_t)b_item * out_vec_stride_1 * 2 + 128 + b_col] = b_buf;
+  }
+}
+
 inline void check_tensor_concat_mla_absorb_q(const at::Tensor& t, int64_t shape2) {
   TORCH_CHECK_EQ(t.dim(), 3);
   TORCH_CHECK_EQ(t.size(2), shape2);
@@ -186,6 +241,8 @@ inline void check_tensor_concat_mla_absorb_q(const at::Tensor& t, int64_t shape2
 
 // TODO further optimize it later
 void concat_mla_absorb_q(at::Tensor a, at::Tensor b, at::Tensor out) {
+  DEBUG_TRACE_PARAMS(a, b, out);
+  DEBUG_DUMP_PARAMS(a, b, out);
   check_tensor_concat_mla_absorb_q(a, A_LAST_DIM);
   check_tensor_concat_mla_absorb_q(b, B_LAST_DIM);
   check_tensor_concat_mla_absorb_q(out, A_LAST_DIM + B_LAST_DIM);
@@ -196,22 +253,45 @@ void concat_mla_absorb_q(at::Tensor a, at::Tensor b, at::Tensor out) {
   TORCH_CHECK_EQ(a.size(1), b.size(1));
   const int num_items = a.size(0) * a.size(1);
 
-  constexpr int num_warps_per_block = 32;
-  const int grid_size = ceil_div(num_items, num_warps_per_block);
-  const int block_size = num_warps_per_block * 32;
+  // 小 shape 且布局可线性化时走新 kernel；否则走老 kernel（行为与原版一致）
+  if (num_items <= 8192 &&
+      a.stride(0) == a.size(1) * a.stride(1) &&
+      b.stride(0) == b.size(1) * b.stride(1) &&
+      out.stride(0) == out.size(1) * out.stride(1) &&
+      a.stride(1) % 8 == 0 && b.stride(1) % 8 == 0 && out.stride(1) % 8 == 0) {
+    // <=512 用 1 item/warp（驻留 warp 数最大化）；否则 4 item/warp。
+    // 注：64x32 试过 1/warp（126.3）劣于 4/warp（149.0）——L2 场景下指令效率仍重要
+    const int items_per_warp = (num_items <= 512) ? 1 : 4;
+    const int warp_count = ceil_div(num_items, items_per_warp);
+    int warps_per_block = 16;  // 16 x 64 = 1024 线程，C500 block 上限
+    while (warps_per_block > 1 && warp_count < warps_per_block) {
+      warps_per_block /= 2;
+    }
+    concat_mla_absorb_q_kernel_small<<<ceil_div(warp_count, warps_per_block),
+                                       warps_per_block * 64, 0, stream>>>(
+        reinterpret_cast<const int4*>(a.data_ptr()),
+        reinterpret_cast<const int4*>(b.data_ptr()),
+        reinterpret_cast<int4*>(out.data_ptr()),
+        num_items, items_per_warp,
+        a.stride(1) / 8, b.stride(1) / 8, out.stride(1) / 8);
+  } else {
+    constexpr int num_warps_per_block = 32;
+    const int grid_size = ceil_div(num_items, num_warps_per_block);
+    const int block_size = num_warps_per_block * 32;
 
-  concat_mla_absorb_q_kernel<<<grid_size, block_size, 0, stream>>>(
-      reinterpret_cast<nv_bfloat16*>(a.data_ptr()),
-      reinterpret_cast<nv_bfloat16*>(b.data_ptr()),
-      reinterpret_cast<nv_bfloat16*>(out.data_ptr()),
-      num_items,
-      a.size(1),
-      a.stride(0),
-      a.stride(1),
-      b.stride(0),
-      b.stride(1),
-      out.stride(0),
-      out.stride(1));
+    concat_mla_absorb_q_kernel<<<grid_size, block_size, 0, stream>>>(
+        reinterpret_cast<nv_bfloat16*>(a.data_ptr()),
+        reinterpret_cast<nv_bfloat16*>(b.data_ptr()),
+        reinterpret_cast<nv_bfloat16*>(out.data_ptr()),
+        num_items,
+        a.size(1),
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        out.stride(0),
+        out.stride(1));
+  }
   cudaError_t err = cudaGetLastError();
   TORCH_CHECK(err == cudaSuccess, "CUDA kernel launch failed: ", cudaGetErrorString(err));
 }

@@ -284,6 +284,13 @@ void dsv4_fused_q_indexer_rope_hadamard_quant(
     const at::Tensor& freqs_cis,
     const at::Tensor& positions);
 
+void deepseek_qk_rope(
+    at::Tensor& q, 
+    std::optional<at::Tensor> k,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    bool inverse);
+
 void sgl_fused_hc_head(
     torch::Tensor output,
     torch::Tensor x,

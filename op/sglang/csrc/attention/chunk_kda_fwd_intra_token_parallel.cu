@@ -2,6 +2,8 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 constexpr int K = 128;
@@ -96,6 +98,8 @@ void chunk_kda_fwd_intra_token_parallel(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& g,
     const at::Tensor& beta, const at::Tensor& aqk, const at::Tensor& akk,
     double scale) {
+  DEBUG_TRACE_PARAMS(q, k, g, beta, aqk, akk, scale);
+  DEBUG_DUMP_PARAMS(q, k, g, beta, aqk, akk, scale);
   TORCH_CHECK(q.is_cuda() && k.is_cuda() && g.is_cuda() && beta.is_cuda(), "inputs must be CUDA tensors");
   TORCH_CHECK(q.scalar_type() == torch::kBFloat16 && k.scalar_type() == torch::kBFloat16, "q/k must be BF16");
   TORCH_CHECK(g.scalar_type() == torch::kFloat32 && beta.scalar_type() == torch::kFloat32, "g/beta must be FP32");

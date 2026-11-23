@@ -19,6 +19,9 @@
 #include <algorithm>
 #include <cstdint>
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 namespace vllm::vocab_embedding {
 
 constexpr int kBlockThreads = 256;
@@ -124,6 +127,8 @@ void vocab_parallel_embedding(
     const torch::Tensor& weight, int64_t org_vocab_start_index,
     int64_t org_vocab_end_index, int64_t num_org_vocab_padding,
     int64_t added_vocab_start_index, int64_t added_vocab_end_index) {
+  DEBUG_TRACE_PARAMS(out, input_ids, weight, org_vocab_start_index, org_vocab_end_index, num_org_vocab_padding, added_vocab_start_index, added_vocab_end_index);
+  DEBUG_DUMP_PARAMS(out, input_ids, weight, org_vocab_start_index, org_vocab_end_index, num_org_vocab_padding, added_vocab_start_index, added_vocab_end_index);
   using torch::headeronly::ScalarType;
   TORCH_CHECK(weight.dim() == 2, "weight must be 2D");
   TORCH_CHECK(out.dim() == 2, "out must be 2D");

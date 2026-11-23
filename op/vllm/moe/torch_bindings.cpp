@@ -4,21 +4,6 @@
 #include <torch/csrc/stable/library.h>
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
-  // Apply topk softmax to the gating outputs.
-  m.def(
-      "topk_softmax(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
-      "token_expert_indices, Tensor gating_output, bool renormalize, Tensor? "
-      "bias, Tensor? is_padding) -> ()");
-  m.impl("topk_softmax", torch::kCUDA, &topk_softmax);
-
-  // Apply topk sigmoid to the gating outputs.
-  m.def(
-      "topk_sigmoid(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
-      "token_expert_indices, Tensor gating_output, bool renormalize, "
-      "Tensor? bias, float routed_scaling_factor, Tensor? is_padding) -> ()");
-  m.impl("topk_sigmoid", torch::kCUDA, &topk_sigmoid);
-
-
   m.def(
       "topk_softplus_sqrt(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
       "token_expert_indices, Tensor gating_output, bool renormalize, float "
@@ -33,7 +18,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "                     int block_size, Tensor! sorted_token_ids,"
       "                     Tensor! experts_ids,"
       "                     Tensor! num_tokens_post_pad,"
-      "                     Tensor? maybe_expert_map) -> ()");
+      "                     Tensor? maybe_expert_map,"
+      "                     Tensor(a!)? scatter_idx=None) -> ()");
   m.impl("moe_align_block_size", torch::kCUDA, &moe_align_block_size);
 
   // Aligning the number of tokens to be processed by each expert such
@@ -73,6 +59,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "expert_first_token_offset, Tensor! inv_permuted_idx, Tensor! "
       "permuted_idx, Tensor! sort_workspace, Tensor! permuted_experts_id, "
       "Tensor! sorted_row_idx, Tensor! topk_ids_for_sort)->()");
+
+  m.def(
+      "moe_prepare_scatter(Tensor topk_ids, Tensor token_expert_indices, "
+      "Tensor? expert_map, int n_expert, int n_local_expert, "
+      "Tensor! expert_first_token_offset, Tensor! scatter_idx, "
+      "Tensor! sort_workspace, Tensor! sorted_experts, Tensor! sorted_rows, "
+      "Tensor! topk_ids_for_sort)->()");
   
   m.def(
       "moe_permute(Tensor input, Tensor topk_ids,"
@@ -114,11 +107,32 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
 }
 STABLE_TORCH_LIBRARY_FRAGMENT(_moe_C, m) {
       m.def(
-      "moe_sum(Tensor input, Tensor! output, Tensor? topk_ids=None, "
-      "Tensor? expert_map=None) -> ()");
+        "fused_globalize_align_block_size(Tensor! topk_idx, Tensor psum,"
+        "                     int rank_expert_offset, int global_num_experts,"
+        "                     int local_num_experts, int block_size,"
+        "                     Tensor! sorted_ids, Tensor! expert_ids,"
+        "                     Tensor! num_tokens_post_pad,"
+        "                     Tensor(a!)? scatter_idx=None) -> ()");
+      m.def(
+        "moe_sum(Tensor input, Tensor! output, Tensor? topk_ids=None, "
+        "Tensor? expert_map=None) -> ()");
+    
+      m.def(
+        "topk_softmax(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
+        "token_expert_indices, Tensor gating_output, bool renormalize, Tensor? "
+        "bias, Tensor? is_padding) -> ()");
+
+    // Apply topk sigmoid to the gating outputs.
+    m.def(
+        "topk_sigmoid(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
+        "token_expert_indices, Tensor gating_output, bool renormalize, "
+        "Tensor? bias, float routed_scaling_factor, Tensor? is_padding) -> ()");
 }
 STABLE_TORCH_LIBRARY_IMPL(_moe_C, CUDA, m) {
+    m.impl("fused_globalize_align_block_size", TORCH_BOX(&fused_globalize_align_block_size));
     m.impl("moe_sum", TORCH_BOX(&moe_sum));
+    m.impl("topk_softmax", TORCH_BOX(&topk_softmax));
+    m.impl("topk_sigmoid", TORCH_BOX(&topk_sigmoid));
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

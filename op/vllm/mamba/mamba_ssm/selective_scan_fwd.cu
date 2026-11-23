@@ -15,6 +15,9 @@
 
 #include "selective_scan.h"
 #include "static_switch.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 template<int kNThreads_, int kNItems_, int kNRows_, bool kIsEvenLen_,
          bool kIsVariableB_, bool kIsVariableC_,
@@ -671,6 +674,8 @@ void selective_scan_fwd(const torch::Tensor &u, const torch::Tensor &delta,
                   const std::optional<torch::Tensor> &initial_state_idx,
                   const std::optional<torch::Tensor> &cu_chunk_seqlen,
                   const std::optional<torch::Tensor> &last_chunk_indices) {
+  DEBUG_TRACE_PARAMS(u, delta, A, B, C, D_, z_, delta_bias_, delta_softplus, query_start_loc, cache_indices, has_initial_state, ssm_states, null_block_id, block_size, block_idx_first_scheduled_token, block_idx_last_scheduled_token, initial_state_idx, cu_chunk_seqlen, last_chunk_indices);
+  DEBUG_DUMP_PARAMS(u, delta, A, B, C, D_, z_, delta_bias_, delta_softplus, query_start_loc, cache_indices, has_initial_state, ssm_states, null_block_id, block_size, block_idx_first_scheduled_token, block_idx_last_scheduled_token, initial_state_idx, cu_chunk_seqlen, last_chunk_indices);
     auto input_type = u.scalar_type();
     auto weight_type = A.scalar_type();
     TORCH_CHECK(input_type == at::ScalarType::Float || input_type == at::ScalarType::Half || input_type == at::ScalarType::BFloat16);

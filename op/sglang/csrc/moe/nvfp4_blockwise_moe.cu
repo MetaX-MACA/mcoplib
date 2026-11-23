@@ -28,6 +28,8 @@
 #include "cutlass/util/reference/host/tensor_norm.h"
 #include "cutlass/util/tensor_view_io.h"
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 using namespace cute;
 
@@ -598,6 +600,8 @@ void cutlass_fp4_group_mm(
     const torch::Tensor& problem_sizes,
     const torch::Tensor& expert_offsets,
     const torch::Tensor& sf_offsets) {
+DEBUG_TRACE_PARAMS(output, a, b, a_blockscale, b_blockscales, alphas, ab_strides, c_strides, problem_sizes, expert_offsets, sf_offsets);
+DEBUG_DUMP_PARAMS(output, a, b, a_blockscale, b_blockscales, alphas, ab_strides, c_strides, problem_sizes, expert_offsets, sf_offsets);
 #if defined ENABLE_NVFP4 && ENABLE_NVFP4
 
   constexpr auto FLOAT4_E2M1X2 = at::ScalarType::Byte;

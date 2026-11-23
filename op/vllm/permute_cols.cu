@@ -4,6 +4,9 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cuda_fp16.h>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 static constexpr int default_threads = 256;
 static constexpr int div_ceil(int a, int b) { return (a + b - 1) / b; }
@@ -65,6 +68,8 @@ __global__ void permute_cols_kernel(int4 const* __restrict__ a_int4_ptr,
 // More efficient version of A[..., perm]
 //  taken from gptq_marlin.cu
 torch::Tensor permute_cols(torch::Tensor const& A, torch::Tensor const& perm) {
+  DEBUG_TRACE_PARAMS(A, perm);
+  DEBUG_DUMP_PARAMS(A, perm);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(A));
   auto dev = A.get_device();
   auto stream = at::cuda::getCurrentCUDAStream(dev);

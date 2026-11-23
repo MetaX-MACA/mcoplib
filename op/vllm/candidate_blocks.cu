@@ -6,6 +6,9 @@
 #include <cmath>
 #include <cstdint>
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 namespace {
 constexpr int THREADS = 256;
 constexpr int SCORE_THREADS = 512;
@@ -517,6 +520,8 @@ void select_candidate_blocks(torch::Tensor logits, c10::optional<torch::Tensor> 
                              torch::Tensor ends, int64_t topk_blocks,
                              int64_t block_size, torch::Tensor out,
                              int64_t row_repeat) {
+  DEBUG_TRACE_PARAMS(logits, starts, ends, topk_blocks, block_size, out, row_repeat);
+  DEBUG_DUMP_PARAMS(logits, starts, ends, topk_blocks, block_size, out, row_repeat);
   check_common(logits, starts, ends, block_size, row_repeat);
   const at::cuda::CUDAGuard device_guard(logits.device());
   int rows = logits.size(0), width = logits.size(1);
@@ -572,6 +577,8 @@ static void apply_candidate_mask_fill_scatter(torch::Tensor logits,
 void apply_candidate_mask(torch::Tensor logits, c10::optional<torch::Tensor> starts,
                           torch::Tensor ends, torch::Tensor candidates,
                           int64_t block_size, int64_t row_repeat) {
+  DEBUG_TRACE_PARAMS(logits, starts, ends, candidates, block_size, row_repeat);
+  DEBUG_DUMP_PARAMS(logits, starts, ends, candidates, block_size, row_repeat);
   check_common(logits, starts, ends, block_size, row_repeat);
   const at::cuda::CUDAGuard device_guard(logits.device());
   int rows = logits.size(0), width = logits.size(1);

@@ -16,6 +16,9 @@
 
 #include "dcp_direct_common.cuh"
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 namespace {
 
 using vllm::direct_dcp::check_cuda_launch;
@@ -225,6 +228,8 @@ void direct_dcp_a2a_lse_reduce(
     torch::Tensor& received_signal, torch::Tensor& epoch,
     torch::Tensor& combined_output, int64_t world_size, int64_t rank,
     int64_t max_num_tokens, bool is_lse_base_on_e) {
+  DEBUG_TRACE_PARAMS(partial_output, partial_lse, seq_lens, query_start_loc, peer_output_ptrs, peer_lse_ptrs, peer_signal_ptrs, received_output, received_lse, received_signal, epoch, combined_output, world_size, rank, max_num_tokens, is_lse_base_on_e);
+  DEBUG_DUMP_PARAMS(partial_output, partial_lse, seq_lens, query_start_loc, peer_output_ptrs, peer_lse_ptrs, peer_signal_ptrs, received_output, received_lse, received_signal, epoch, combined_output, world_size, rank, max_num_tokens, is_lse_base_on_e);
   TORCH_CHECK(partial_output.is_cuda() && partial_lse.is_cuda(),
                   "partial output and LSE must be CUDA tensors");
   auto output_dtype = partial_output.scalar_type();

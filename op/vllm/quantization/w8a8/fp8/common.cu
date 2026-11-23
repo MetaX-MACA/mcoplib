@@ -6,6 +6,8 @@
 
 #include <cub/cub.cuh>
 #include <tuple>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 namespace vllm {
 
 // STRIDE_I_ZERO: true if scale_stride_i == 0 (per-tensor or per-channel)
@@ -189,6 +191,10 @@ void static_scaled_fp8_quant(
     std::optional<std::tuple<int64_t, int64_t>>
         opt_group_shape)  // optional explicit (group_m, group_n)
 {
+  // NOTE: opt_group_shape (std::optional<std::tuple<int64_t,int64_t>>) has no
+  // operator<<, so it is omitted from the dump/trace args (same as at::ScalarType).
+  DEBUG_TRACE_PARAMS(out, input, scale);
+  DEBUG_DUMP_PARAMS(out, input, scale);
   TORCH_CHECK(input.stride(-1) == 1,
               "last dimension of input must be contiguous");
   TORCH_CHECK(out.stride(-1) == 1,
@@ -326,6 +332,8 @@ void dynamic_scaled_fp8_quant(torch::Tensor& out,          // [..., d]
                               torch::Tensor const& input,  // [..., d]
                               torch::Tensor& scale)        // [1]
 {
+  DEBUG_TRACE_PARAMS(out, input, scale);
+  DEBUG_DUMP_PARAMS(out, input, scale);
   TORCH_CHECK(input.stride(-1) == 1,
               "last dimension of input must be contiguous");
   TORCH_CHECK(out.stride(-1) == 1,
@@ -370,6 +378,8 @@ void dynamic_per_token_scaled_fp8_quant(
     torch::Tensor& out,          // [..., d]
     torch::Tensor const& input,  // [..., d]
     torch::Tensor& scales, std::optional<at::Tensor> const& scale_ub) {
+  DEBUG_TRACE_PARAMS(out, input, scales, scale_ub);
+  DEBUG_DUMP_PARAMS(out, input, scales, scale_ub);
   TORCH_CHECK(input.stride(-1) == 1,
               "last dimension of input must be contiguous");
   TORCH_CHECK(out.stride(-1) == 1,

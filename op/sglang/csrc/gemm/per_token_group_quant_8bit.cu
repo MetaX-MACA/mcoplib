@@ -5,6 +5,8 @@
 #include "vec_dtypes.cuh"
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 __device__ __forceinline__ float GroupReduceMax(float val, const int tid) {
   unsigned mask = threadIdx.x % 32 >= 16 ? 0xffff0000 : 0x0000ffff;
@@ -122,6 +124,8 @@ void sgl_per_token_group_quant_8bit(
     double min_8bit,
     double max_8bit,
     bool scale_ue8m0) {
+  DEBUG_TRACE_PARAMS(input, output_q, output_s, group_size, eps, min_8bit, max_8bit, scale_ue8m0);
+  DEBUG_DUMP_PARAMS(input, output_q, output_s, group_size, eps, min_8bit, max_8bit, scale_ue8m0);
   CHECK_INPUT(input);
   CHECK_INPUT(output_q);
 

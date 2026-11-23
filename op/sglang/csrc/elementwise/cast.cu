@@ -1,4 +1,6 @@
 #include "pytorch_extension_utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 template <typename T>
 struct ConvertToFP8 {
@@ -151,6 +153,8 @@ void downcast_fp8(
     at::Tensor& loc,
     int64_t mult,
     int64_t offset) {
+  DEBUG_TRACE_PARAMS(k, v, k_out, v_out, k_scale, v_scale, loc, mult, offset);
+  DEBUG_DUMP_PARAMS(k, v, k_out, v_out, k_scale, v_scale, loc, mult, offset);
   CHECK_INPUT(k);
   CHECK_INPUT(v);
   CHECK_INPUT(k_out);

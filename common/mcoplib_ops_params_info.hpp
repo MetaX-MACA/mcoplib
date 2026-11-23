@@ -8,6 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <ATen/ATen.h> // 确保包含 ATen
+#include <torch/csrc/stable/tensor.h> // 支持 abi3/deferred 算子的 stable::Tensor
 
 // ==========================================
 // Part 1: 辅助工具函数 (保持不变)
@@ -102,6 +103,30 @@ namespace debug_utils {
         }
     }
 
+    // 针对 torch::stable::Tensor 的特化（abi3/deferred 算子）
+    inline void print_value(std::ostream& os, const torch::stable::Tensor& tensor) {
+        os << "Tensor(Shape=[";
+        for (int64_t i = 0; i < tensor.dim(); ++i) {
+            os << tensor.size(i) << (i < tensor.dim() - 1 ? ", " : "");
+        }
+        os << "], Dtype=" << torch::headeronly::toString(tensor.scalar_type())
+           << ", Device=" << (tensor.is_cuda()
+                                  ? "cuda:" + std::to_string(tensor.get_device_index())
+                                  : "cpu")
+           << ")";
+    }
+
+    // 针对 std::vector 的特化
+    template <typename T>
+    void print_value(std::ostream& os, const std::vector<T>& vec) {
+        os << "[";
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (i > 0) os << ", ";
+            print_value(os, vec[i]);
+        }
+        os << "]";
+    }
+
     // 针对 Optional 的特化
     template <typename T>
     void print_value(std::ostream& os, const std::optional<T>& opt) {
@@ -127,8 +152,8 @@ namespace debug_utils {
 // ==========================================
 
 // 1. 计数器宏：支持自动推导 0~20 个参数
-#define GET_ARG_COUNT(...) GET_ARG_COUNT_INNER(__VA_ARGS__, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1)
-#define GET_ARG_COUNT_INNER(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, N, ...) N
+#define GET_ARG_COUNT(...) GET_ARG_COUNT_INNER(__VA_ARGS__, 64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1)
+#define GET_ARG_COUNT_INNER(_1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _21, _22, _23, _24, _25, _26, _27, _28, _29, _30, _31, _32, _33, _34, _35, _36, _37, _38, _39, _40, _41, _42, _43, _44, _45, _46, _47, _48, _49, _50, _51, _52, _53, _54, _55, _56, _57, _58, _59, _60, _61, _62, _63, _64, N, ...) N
 
 // 2. 拼接宏
 #define CONCAT(A, B) CONCAT_INNER(A, B)
@@ -158,6 +183,50 @@ namespace debug_utils {
 #define FOR_EACH_18(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_17(__VA_ARGS__)
 #define FOR_EACH_19(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_18(__VA_ARGS__)
 #define FOR_EACH_20(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_19(__VA_ARGS__)
+#define FOR_EACH_21(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_20(__VA_ARGS__)
+#define FOR_EACH_22(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_21(__VA_ARGS__)
+#define FOR_EACH_23(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_22(__VA_ARGS__)
+#define FOR_EACH_24(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_23(__VA_ARGS__)
+#define FOR_EACH_25(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_24(__VA_ARGS__)
+#define FOR_EACH_26(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_25(__VA_ARGS__)
+#define FOR_EACH_27(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_26(__VA_ARGS__)
+#define FOR_EACH_28(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_27(__VA_ARGS__)
+#define FOR_EACH_29(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_28(__VA_ARGS__)
+#define FOR_EACH_30(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_29(__VA_ARGS__)
+#define FOR_EACH_31(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_30(__VA_ARGS__)
+#define FOR_EACH_32(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_31(__VA_ARGS__)
+#define FOR_EACH_33(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_32(__VA_ARGS__)
+#define FOR_EACH_34(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_33(__VA_ARGS__)
+#define FOR_EACH_35(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_34(__VA_ARGS__)
+#define FOR_EACH_36(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_35(__VA_ARGS__)
+#define FOR_EACH_37(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_36(__VA_ARGS__)
+#define FOR_EACH_38(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_37(__VA_ARGS__)
+#define FOR_EACH_39(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_38(__VA_ARGS__)
+#define FOR_EACH_40(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_39(__VA_ARGS__)
+#define FOR_EACH_41(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_40(__VA_ARGS__)
+#define FOR_EACH_42(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_41(__VA_ARGS__)
+#define FOR_EACH_43(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_42(__VA_ARGS__)
+#define FOR_EACH_44(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_43(__VA_ARGS__)
+#define FOR_EACH_45(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_44(__VA_ARGS__)
+#define FOR_EACH_46(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_45(__VA_ARGS__)
+#define FOR_EACH_47(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_46(__VA_ARGS__)
+#define FOR_EACH_48(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_47(__VA_ARGS__)
+#define FOR_EACH_49(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_48(__VA_ARGS__)
+#define FOR_EACH_50(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_49(__VA_ARGS__)
+#define FOR_EACH_51(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_50(__VA_ARGS__)
+#define FOR_EACH_52(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_51(__VA_ARGS__)
+#define FOR_EACH_53(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_52(__VA_ARGS__)
+#define FOR_EACH_54(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_53(__VA_ARGS__)
+#define FOR_EACH_55(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_54(__VA_ARGS__)
+#define FOR_EACH_56(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_55(__VA_ARGS__)
+#define FOR_EACH_57(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_56(__VA_ARGS__)
+#define FOR_EACH_58(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_57(__VA_ARGS__)
+#define FOR_EACH_59(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_58(__VA_ARGS__)
+#define FOR_EACH_60(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_59(__VA_ARGS__)
+#define FOR_EACH_61(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_60(__VA_ARGS__)
+#define FOR_EACH_62(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_61(__VA_ARGS__)
+#define FOR_EACH_63(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_62(__VA_ARGS__)
+#define FOR_EACH_64(x, ...) debug_utils::log_argument(#x, x, false); FOR_EACH_63(__VA_ARGS__)
 
 // 4. 最终分发宏
 #define FOR_EACH_(N, ...) CONCAT(FOR_EACH_, N)(__VA_ARGS__)

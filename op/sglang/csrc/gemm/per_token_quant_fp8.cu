@@ -4,6 +4,8 @@
 #include "vec_dtypes.cuh"
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 static constexpr int kWarpSize = 32;
 
@@ -164,6 +166,8 @@ __global__ void per_token_quant_fp8_small_batch_kernel(
 }
 
 void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch::Tensor output_s) {
+  DEBUG_TRACE_PARAMS(input, output_q, output_s);
+  DEBUG_DUMP_PARAMS(input, output_q, output_s);
   CHECK_INPUT(input);
   CHECK_INPUT(output_q);
   CHECK_INPUT(output_s);

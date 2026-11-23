@@ -24,6 +24,8 @@
 #include "cuda_bf16.h"
 #include "cuda_runtime.h"
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 static constexpr int DEFAULT_NUM_EXPERTS = 256;
 static constexpr int KIMI_K2_NUM_EXPERTS = 384;
@@ -92,6 +94,8 @@ void dsv3_router_gemm(
     const torch::Tensor& mat_a,  // [num_tokens, hidden_dim]
     const torch::Tensor& mat_b   // [num_experts, hidden_dim]
 ) {
+  DEBUG_TRACE_PARAMS(output, mat_a, mat_b);
+  DEBUG_DUMP_PARAMS(output, mat_a, mat_b);
   TORCH_CHECK(output.dim() == 2 && mat_a.dim() == 2 && mat_b.dim() == 2);
 
   const int num_tokens = mat_a.size(0);

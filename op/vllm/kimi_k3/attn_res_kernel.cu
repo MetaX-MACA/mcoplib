@@ -47,6 +47,8 @@
 #include <cstdio>
 #include <cuda_runtime.h>
 #include <type_traits>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 using bf16_t = __nv_bfloat16;
 
@@ -718,6 +720,8 @@ void kimi_k3_attn_res(torch::Tensor& prefix,
                       torch::Tensor& output, int64_t num_blocks,
                       int64_t block_write_idx, double eps,
                       double output_norm_eps) {
+  DEBUG_TRACE_PARAMS(prefix, delta, blocks, norm_weight, qk_weight, output_norm_weight, output, num_blocks, block_write_idx, eps, output_norm_eps);
+  DEBUG_DUMP_PARAMS(prefix, delta, blocks, norm_weight, qk_weight, output_norm_weight, output, num_blocks, block_write_idx, eps, output_norm_eps);
   int const num_tokens = static_cast<int>(prefix.size(0));
   int const device = prefix.get_device();
   auto stream = at::cuda::getCurrentCUDAStream(device);

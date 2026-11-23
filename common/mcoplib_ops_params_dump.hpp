@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ATen/ATen.h>
-#include <torch/extension.h>
+#include <torch/csrc/stable/tensor.h> // 支持 abi3/deferred 算子的 stable::Tensor
 #include <string>
 #include <sstream>
 #include <fstream>
@@ -19,7 +19,7 @@
 #include <cstdio>      // for snprintf
 #include <sys/stat.h>  // for mkdir
 #include <unistd.h>    // for getpid
-namespace mcop {
+namespace mcoplib {
 namespace debug {
 
 // 运行期环境变量检查 - 完全通过环境变量控制，无需编译期宏
@@ -119,12 +119,25 @@ struct TypeInfo<at::Tensor> {
     static std::string name() { return "at::Tensor"; }
 };
 
+// stable::Tensor 特化（abi3/deferred 算子）
+template<>
+struct TypeInfo<torch::stable::Tensor> {
+    static std::string name() { return "torch::stable::Tensor"; }
+};
+
 // 检测是否为 std::optional 的 Type Trait
 template<typename T>
 struct is_optional : std::false_type {};
 
 template<typename T>
 struct is_optional<std::optional<T>> : std::true_type {};
+
+// 检测是否为 std::vector 的 Type Trait
+template<typename T>
+struct is_vector : std::false_type {};
+
+template<typename T, typename Alloc>
+struct is_vector<std::vector<T, Alloc>> : std::true_type {};
 
 // 参数序列化器
 class ParamSerializer {
@@ -194,7 +207,7 @@ public:
         } else {
             if (dump_full_tensor()) {
                 // Dump 所有数据：整块拷回 CPU（要全量，不可避免）
-                at::Tensor cpu_tensor = tensor.device().is_cpu() ? tensor : tensor.to(torch::kCPU);
+                at::Tensor cpu_tensor = tensor.device().is_cpu() ? tensor : tensor.to(at::kCPU);
                 value_ss << dump_tensor_full(cpu_tensor);
             } else {
                 // Dump 采样数据（前N个和后N个）：只拷被采样的少量元素回 CPU，
@@ -202,13 +215,13 @@ public:
                 size_t sample_size = get_tensor_dump_sample_size();
                 if (total_elements <= 2 * sample_size) {
                     // 元素太少，直接全量拷（本身就没多大）
-                    at::Tensor cpu_tensor = tensor.device().is_cpu() ? tensor : tensor.to(torch::kCPU);
+                    at::Tensor cpu_tensor = tensor.device().is_cpu() ? tensor : tensor.to(at::kCPU);
                     value_ss << dump_tensor_full(cpu_tensor);
                 } else {
                     at::Tensor flat = tensor.flatten();
-                    at::Tensor head = flat.slice(0, 0, static_cast<int64_t>(sample_size)).to(torch::kCPU);
+                    at::Tensor head = flat.slice(0, 0, static_cast<int64_t>(sample_size)).to(at::kCPU);
                     at::Tensor tail = flat.slice(0, static_cast<int64_t>(total_elements - sample_size),
-                                                  static_cast<int64_t>(total_elements)).to(torch::kCPU);
+                                                  static_cast<int64_t>(total_elements)).to(at::kCPU);
                     value_ss << dump_tensor_sample(head, tail);
                 }
                 value_ss << " (showing " << std::min(2 * sample_size, total_elements)
@@ -219,6 +232,32 @@ public:
         // 添加数据指针信息
         value_ss << " [data_ptr=" << data_ptr_str << "]";
         info.value = value_ss.str();
+
+        return info;
+    }
+
+    // stable::Tensor 序列化 - 只 dump shape/dtype/device（不拷数据，abi3 张量无法按 dtype 访问内容）
+    static ParamInfo serialize_stable_tensor(const char* name, const torch::stable::Tensor& tensor) {
+        ParamInfo info;
+        info.name = name;
+        info.type = TypeInfo<torch::stable::Tensor>::name();
+        info.dtype = torch::headeronly::toString(tensor.scalar_type());
+
+        std::ostringstream shape_ss;
+        shape_ss << "[";
+        for (int64_t i = 0; i < tensor.dim(); ++i) {
+            if (i > 0) shape_ss << ", ";
+            shape_ss << tensor.size(i);
+        }
+        shape_ss << "]";
+        info.shape = shape_ss.str();
+
+        std::string device = tensor.is_cuda()
+                                 ? "cuda:" + std::to_string(tensor.get_device_index())
+                                 : "cpu";
+        info.value = "Tensor(Shape=" + info.shape + ", Dtype=" + info.dtype +
+                     ", Device=" + device + ")";
+        info.bytes = tensor.numel() * tensor.element_size();
 
         return info;
     }
@@ -364,6 +403,28 @@ public:
         ss << "\"" << str << "\" (length=" << str.size() << ")";
         info.value = ss.str();
         info.bytes = sizeof(std::string) + str.size();
+
+        return info;
+    }
+
+    // std::vector<T> 特化
+    template<typename T>
+    static ParamInfo serialize_vector(const char* name, const std::vector<T>& vec) {
+        ParamInfo info;
+        info.name = name;
+        info.type = "std::vector<" + TypeInfo<T>::name() + ">";
+        info.dtype = TypeInfo<T>::name();
+        info.shape = "[" + std::to_string(vec.size()) + "]";
+
+        std::ostringstream ss;
+        ss << "[";
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (i > 0) ss << ", ";
+            ss << vec[i];
+        }
+        ss << "]";
+        info.value = ss.str();
+        info.bytes = sizeof(T) * vec.size();
 
         return info;
     }
@@ -576,7 +637,10 @@ ParamSerializer::ParamInfo serialize_single_param_impl(const T& arg) {
 
     if constexpr (std::is_same_v<DecayT, at::Tensor>) {
         return ParamSerializer::serialize_tensor("", arg);
-    } 
+    }
+    else if constexpr (std::is_same_v<DecayT, torch::stable::Tensor>) {
+        return ParamSerializer::serialize_stable_tensor("", arg);
+    }
     else if constexpr (std::is_same_v<DecayT, std::string>) {
         return ParamSerializer::serialize_string("", arg);
     } 
@@ -586,7 +650,10 @@ ParamSerializer::ParamInfo serialize_single_param_impl(const T& arg) {
     } 
     else if constexpr (std::is_pointer_v<DecayT>) {
         return ParamSerializer::serialize_pointer("", arg);
-    } 
+    }
+    else if constexpr (is_vector<DecayT>::value) {
+        return ParamSerializer::serialize_vector("", arg);
+    }
     // --- std::optional 处理逻辑优化 ---
     else if constexpr (is_optional<DecayT>::value) {
         // 获取 optional 内部的类型，例如 optional<float> -> InnerType 是 float
@@ -749,7 +816,7 @@ inline void dump_params_simple(const char* function_name, const Args&... args) {
 }
 
 } // namespace debug
-} // namespace mcop
+} // namespace mcoplib
 
 // ============================================================================
 // 统一的宏接口 - DEBUG_DUMP_PARAMS
@@ -768,12 +835,22 @@ inline void dump_params_simple(const char* function_name, const Args&... args) {
 
 #define PP_ARG_N( \
           _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, \
-         _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, \
+          _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, \
+          _21, _22, _23, _24, _25, _26, _27, _28, _29, _30, \
+          _31, _32, _33, _34, _35, _36, _37, _38, _39, _40, \
+          _41, _42, _43, _44, _45, _46, _47, _48, _49, _50, \
+          _51, _52, _53, _54, _55, _56, _57, _58, _59, _60, \
+          _61, _62, _63, _64, \
          N, ...) N
 
 #define PP_RSEQ_N() \
-         20, 19, 18, 17, 16, 15, 14, 13, 12, 11, \
-         10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
+         64, 63, 62, 61, 60, 59, 58, 57, 56, 55, \
+         54, 53, 52, 51, 50, 49, 48, 47, 46, 45, \
+         44, 43, 42, 41, 40, 39, 38, 37, 36, 35, \
+         34, 33, 32, 31, 30, 29, 28, 27, 26, 25, \
+         24, 23, 22, 21, 20, 19, 18, 17, 16, 15, \
+         14, 13, 12, 11, 10, 9, 8, 7, 6, 5, \
+         4, 3, 2, 1, 0,
 
 // 宏重载选择器
 #define SELECT_MACRO_IMPL(count, ...) MACRO_CONCATENATE_(DEBUG_DUMP_PARAMS_IMPL_, count)(__VA_ARGS__)
@@ -782,182 +859,578 @@ inline void dump_params_simple(const char* function_name, const Args&... args) {
 // 1-20 个参数的实现 - 使用字符串化操作符捕获实际变量名
 #define DEBUG_DUMP_PARAMS_IMPL_1(x1) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1}; \
             std::vector<const char*> _names_vec(_names, _names + 1); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_2(x1, x2) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2}; \
             std::vector<const char*> _names_vec(_names, _names + 2); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_3(x1, x2, x3) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3}; \
             std::vector<const char*> _names_vec(_names, _names + 3); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_4(x1, x2, x3, x4) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4}; \
             std::vector<const char*> _names_vec(_names, _names + 4); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_5(x1, x2, x3, x4, x5) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5}; \
             std::vector<const char*> _names_vec(_names, _names + 5); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_6(x1, x2, x3, x4, x5, x6) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6}; \
             std::vector<const char*> _names_vec(_names, _names + 6); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_7(x1, x2, x3, x4, x5, x6, x7) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7}; \
             std::vector<const char*> _names_vec(_names, _names + 7); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_8(x1, x2, x3, x4, x5, x6, x7, x8) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8}; \
             std::vector<const char*> _names_vec(_names, _names + 8); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_9(x1, x2, x3, x4, x5, x6, x7, x8, x9) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9}; \
             std::vector<const char*> _names_vec(_names, _names + 9); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_10(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10}; \
             std::vector<const char*> _names_vec(_names, _names + 10); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10); \
         } \
     } while(0)
 
 // 为了节省空间，11-20 个参数的实现 - 使用字符串化操作符捕获实际变量名
 #define DEBUG_DUMP_PARAMS_IMPL_11(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11}; \
             std::vector<const char*> _names_vec(_names, _names + 11); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_12(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12}; \
             std::vector<const char*> _names_vec(_names, _names + 12); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_13(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13}; \
             std::vector<const char*> _names_vec(_names, _names + 13); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_14(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14}; \
             std::vector<const char*> _names_vec(_names, _names + 14); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_15(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15}; \
             std::vector<const char*> _names_vec(_names, _names + 15); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_16(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16}; \
             std::vector<const char*> _names_vec(_names, _names + 16); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_17(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17}; \
             std::vector<const char*> _names_vec(_names, _names + 17); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_18(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18}; \
             std::vector<const char*> _names_vec(_names, _names + 18); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_19(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19}; \
             std::vector<const char*> _names_vec(_names, _names + 19); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19); \
         } \
     } while(0)
 
 #define DEBUG_DUMP_PARAMS_IMPL_20(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20) \
     do { \
-        if (::mcop::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
             constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20}; \
             std::vector<const char*> _names_vec(_names, _names + 20); \
-            ::mcop::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_21(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21}; \
+            std::vector<const char*> _names_vec(_names, _names + 21); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_22(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22}; \
+            std::vector<const char*> _names_vec(_names, _names + 22); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_23(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23}; \
+            std::vector<const char*> _names_vec(_names, _names + 23); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_24(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24}; \
+            std::vector<const char*> _names_vec(_names, _names + 24); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_25(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25}; \
+            std::vector<const char*> _names_vec(_names, _names + 25); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_26(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26}; \
+            std::vector<const char*> _names_vec(_names, _names + 26); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_27(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27}; \
+            std::vector<const char*> _names_vec(_names, _names + 27); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_28(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28}; \
+            std::vector<const char*> _names_vec(_names, _names + 28); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_29(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29}; \
+            std::vector<const char*> _names_vec(_names, _names + 29); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_30(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30}; \
+            std::vector<const char*> _names_vec(_names, _names + 30); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_31(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31}; \
+            std::vector<const char*> _names_vec(_names, _names + 31); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_32(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32}; \
+            std::vector<const char*> _names_vec(_names, _names + 32); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_33(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33}; \
+            std::vector<const char*> _names_vec(_names, _names + 33); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_34(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34}; \
+            std::vector<const char*> _names_vec(_names, _names + 34); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_35(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35}; \
+            std::vector<const char*> _names_vec(_names, _names + 35); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_36(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36}; \
+            std::vector<const char*> _names_vec(_names, _names + 36); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_37(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37}; \
+            std::vector<const char*> _names_vec(_names, _names + 37); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_38(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38}; \
+            std::vector<const char*> _names_vec(_names, _names + 38); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_39(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39}; \
+            std::vector<const char*> _names_vec(_names, _names + 39); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_40(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40}; \
+            std::vector<const char*> _names_vec(_names, _names + 40); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_41(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41}; \
+            std::vector<const char*> _names_vec(_names, _names + 41); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_42(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42}; \
+            std::vector<const char*> _names_vec(_names, _names + 42); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_43(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43}; \
+            std::vector<const char*> _names_vec(_names, _names + 43); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_44(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44}; \
+            std::vector<const char*> _names_vec(_names, _names + 44); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_45(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45}; \
+            std::vector<const char*> _names_vec(_names, _names + 45); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_46(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46}; \
+            std::vector<const char*> _names_vec(_names, _names + 46); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_47(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47}; \
+            std::vector<const char*> _names_vec(_names, _names + 47); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_48(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48}; \
+            std::vector<const char*> _names_vec(_names, _names + 48); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_49(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49}; \
+            std::vector<const char*> _names_vec(_names, _names + 49); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_50(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50}; \
+            std::vector<const char*> _names_vec(_names, _names + 50); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_51(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51}; \
+            std::vector<const char*> _names_vec(_names, _names + 51); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_52(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52}; \
+            std::vector<const char*> _names_vec(_names, _names + 52); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_53(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53}; \
+            std::vector<const char*> _names_vec(_names, _names + 53); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_54(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54}; \
+            std::vector<const char*> _names_vec(_names, _names + 54); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_55(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55}; \
+            std::vector<const char*> _names_vec(_names, _names + 55); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_56(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56}; \
+            std::vector<const char*> _names_vec(_names, _names + 56); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_57(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57}; \
+            std::vector<const char*> _names_vec(_names, _names + 57); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_58(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57, #x58}; \
+            std::vector<const char*> _names_vec(_names, _names + 58); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_59(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57, #x58, #x59}; \
+            std::vector<const char*> _names_vec(_names, _names + 59); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_60(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57, #x58, #x59, #x60}; \
+            std::vector<const char*> _names_vec(_names, _names + 60); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_61(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57, #x58, #x59, #x60, #x61}; \
+            std::vector<const char*> _names_vec(_names, _names + 61); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_62(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57, #x58, #x59, #x60, #x61, #x62}; \
+            std::vector<const char*> _names_vec(_names, _names + 62); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_63(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62, x63) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57, #x58, #x59, #x60, #x61, #x62, #x63}; \
+            std::vector<const char*> _names_vec(_names, _names + 63); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62, x63); \
+        } \
+    } while(0)
+
+#define DEBUG_DUMP_PARAMS_IMPL_64(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62, x63, x64) \
+    do { \
+        if (::mcoplib::debug::should_dump(MCOP_GET_FUNC_NAME())) { \
+            constexpr const char* _names[] = {#x1, #x2, #x3, #x4, #x5, #x6, #x7, #x8, #x9, #x10, #x11, #x12, #x13, #x14, #x15, #x16, #x17, #x18, #x19, #x20, #x21, #x22, #x23, #x24, #x25, #x26, #x27, #x28, #x29, #x30, #x31, #x32, #x33, #x34, #x35, #x36, #x37, #x38, #x39, #x40, #x41, #x42, #x43, #x44, #x45, #x46, #x47, #x48, #x49, #x50, #x51, #x52, #x53, #x54, #x55, #x56, #x57, #x58, #x59, #x60, #x61, #x62, #x63, #x64}; \
+            std::vector<const char*> _names_vec(_names, _names + 64); \
+            ::mcoplib::debug::dump_params(MCOP_GET_FUNC_NAME(), _names_vec, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30, x31, x32, x33, x34, x35, x36, x37, x38, x39, x40, x41, x42, x43, x44, x45, x46, x47, x48, x49, x50, x51, x52, x53, x54, x55, x56, x57, x58, x59, x60, x61, x62, x63, x64); \
         } \
     } while(0)
 

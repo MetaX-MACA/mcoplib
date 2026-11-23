@@ -29,6 +29,8 @@ limitations under the License.
 #endif
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -509,6 +511,8 @@ void topk_sigmoid(
     const bool renormalize,
     const c10::optional<torch::Tensor>& correction_bias,
     const c10::optional<torch::Tensor>& num_token_non_padded) {
+  DEBUG_TRACE_PARAMS(topk_weights, topk_indices, gating_output, renormalize, correction_bias, num_token_non_padded);
+  DEBUG_DUMP_PARAMS(topk_weights, topk_indices, gating_output, renormalize, correction_bias, num_token_non_padded);
   // Check data type
   TORCH_CHECK(
       gating_output.scalar_type() == at::ScalarType::Float || gating_output.scalar_type() == at::ScalarType::Half ||

@@ -5,6 +5,8 @@
 #include <cub/cub.cuh>
 #include "../kernel/utils.h"
 #include "../include/router_bias_topk.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 template <int VPT>
 struct BytesToType;
@@ -565,6 +567,9 @@ void router_bias_topk(
     const int nan_row_i_out
     )
 {
+    DEBUG_TRACE_PARAMS(gating_output, router_bias, topk_weights, topk_ids, topk, renormalize, check_nan, routed_scaling_factor, nan_row_i_out);
+    DEBUG_DUMP_PARAMS(gating_output, router_bias, topk_weights, topk_ids, topk, renormalize, check_nan, routed_scaling_factor, nan_row_i_out);
+
     TORCH_CHECK(gating_output.device().is_cuda(), "input must be on CUDA");
     TORCH_CHECK(router_bias.device().is_cuda(), "sin must be on CUDA");
     TORCH_CHECK(topk_weights.device().is_cuda(), "cos must be on CUDA");

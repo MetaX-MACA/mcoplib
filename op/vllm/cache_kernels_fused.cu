@@ -7,6 +7,9 @@
 #include "quantization/w8a8/fp8/common.cuh"
 
 #include "quantization/w8a8/fp8/metax/quant_utils.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 
 namespace vllm {
@@ -210,6 +213,8 @@ void concat_and_cache_mla_rope_fused(
     torch::Tensor&
         kv_cache,  // [num_blocks, block_size, (kv_lora_rank + rot_dim)]
     const std::string& kv_cache_dtype, torch::Tensor& kv_cache_quant_scale) {
+  DEBUG_TRACE_PARAMS(positions, q_pe, k_pe, kv_c, rope_cos_sin_cache, rope_is_neox, slot_mapping, kv_cache, kv_cache_dtype, kv_cache_quant_scale);
+  DEBUG_DUMP_PARAMS(positions, q_pe, k_pe, kv_c, rope_cos_sin_cache, rope_is_neox, slot_mapping, kv_cache, kv_cache_dtype, kv_cache_quant_scale);
   // NOTE(woosuk): In vLLM V1, query/key/position.size(0) can be different from
   // slot_mapping.size(0) because of padding for CUDA graphs.
   // In vLLM V0, key.size(0) is always equal to slot_mapping.size(0) because

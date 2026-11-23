@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <utility>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -206,6 +208,9 @@ torch::Tensor mhc_post_dispatch(torch::Tensor x, torch::Tensor residual,
 
 torch::Tensor mhc_post_cuda(torch::Tensor x, torch::Tensor residual,
     torch::Tensor post_layer_mix, torch::Tensor comb_res_mix) {
+  DEBUG_TRACE_PARAMS(x, residual, post_layer_mix, comb_res_mix);
+  DEBUG_DUMP_PARAMS(x, residual, post_layer_mix, comb_res_mix);
+
   return mhc_post_dispatch(x, residual, post_layer_mix, comb_res_mix,
                            torch::empty_like(residual), -1, 256);
 }
