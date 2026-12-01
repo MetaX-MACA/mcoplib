@@ -10,7 +10,40 @@ import mcoplib
 import mcoplib._C
 import pytest
 
+def assert_topk_equal(logits_mod, seq_lens_mod, output_gpu, ref, topk, msg=""):
+    gpu_np = output_gpu.cpu().numpy()
+    lens = seq_lens_mod.ravel() if seq_lens_mod.ndim > 1 else seq_lens_mod
+    num_rows, stride = logits_mod.shape
 
+    for r in range(num_rows):
+        length = max(0, min(int(lens[r]), stride))
+        k = min(topk, length)
+        g_row = gpu_np[r]
+        c_row = ref[r]
+
+        if length <= topk:
+            # Trivial 路径：有效下标 [0..length-1] 与 -1 填充必须完全一致
+            assert np.array_equal(np.sort(g_row), np.sort(c_row)), (
+                f"{msg} (row={r}, trivial length={length})"
+            )
+            continue
+
+        # 1. 无越界、无漏写、无重复下标
+        assert (g_row >= 0).all() and (g_row < length).all(), (
+            f"{msg} (row={r}, oob/missed indices)"
+        )
+        assert len(np.unique(g_row)) == k, (
+            f"{msg} (row={r}, duplicate indices)"
+        )
+
+        # 2. 若下标集合不同，校验对应的 FP32 分数多重集是否逐比特相等（合法 tie）
+        if not np.array_equal(np.sort(g_row), np.sort(c_row)):
+            g_vals = np.sort(logits_mod[r, g_row])[::-1]
+            c_vals = np.sort(logits_mod[r, c_row])[::-1]
+            assert np.array_equal(g_vals, c_vals), (
+                f"{msg} (row={r}, length={length}, score mismatch)"
+            )
+            
 def top_k_per_row_decode_numpy(logits, seq_lens, topk_tokens):
     if seq_lens.ndim > 1:
         seq_lens = seq_lens.ravel()
@@ -156,8 +189,11 @@ def test_persistent_topk_filtered_topk_rows(num_rows, length, topk):
 
     gpu = np.sort(output.cpu().numpy(), axis=-1)
     cpu = np.sort(ref, axis=-1)
-
-    assert np.array_equal(gpu, cpu), f"filtered_topk branch failed: {num_rows=}, {length=}, {topk=}"
+    
+    assert_topk_equal(
+    logits_mod, seq_lens_mod, output, ref, topk,
+    msg=f"filtered_topk branch failed: {num_rows=}, {length=}, {topk=}",
+    )
 
 
 @pytest.mark.parametrize("stride_kind", ["vec4", "vec2", "vec1"])

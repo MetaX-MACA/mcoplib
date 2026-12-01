@@ -188,10 +188,10 @@ __device__ __noinline__ void histogram_2048_topk(
     reg_bins[nitems++] = b1;
     reg_bins[nitems++] = b2;
     reg_bins[nitems++] = b3;
-    atomicAdd(&histo[b0], 1);
-    atomicAdd(&histo[b1], 1);
-    atomicAdd(&histo[b2], 1);
-    atomicAdd(&histo[b3], 1);
+    if (base < seq_len)     atomicAdd(&histo[b0], 1);
+    if (base + 1 < seq_len) atomicAdd(&histo[b1], 1);
+    if (base + 2 < seq_len) atomicAdd(&histo[b2], 1);
+    if (base + 3 < seq_len) atomicAdd(&histo[b3], 1);
   }
   __syncthreads();
 
