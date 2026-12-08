@@ -650,14 +650,14 @@ __launch_bounds__(TPB) __global__
     __shared__ float normalizing_factor;
     __shared__ float float_max;
 
-    const int thread_row_offset = blockIdx.x * num_cols;
+    const int64_t thread_row_offset = static_cast<int64_t>(blockIdx.x) * num_cols;
 
     cub::Sum sum;
     float threadData(-FLT_MAX);
 
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
-        const int idx = thread_row_offset + ii;
+        const int64_t idx = thread_row_offset + ii;
         threadData = max(input[idx], threadData);
     }
 
@@ -672,7 +672,7 @@ __launch_bounds__(TPB) __global__
 
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
-        const int idx = thread_row_offset + ii;
+        const int64_t idx = thread_row_offset + ii;
         threadData += exp(((input[idx]) - float_max));
     }
 
@@ -686,7 +686,7 @@ __launch_bounds__(TPB) __global__
 
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
-        const int idx = thread_row_offset + ii;
+        const int64_t idx = thread_row_offset + ii;
         const float val = exp(((input[idx]) - float_max)) * normalizing_factor;
         output[idx] = (val);
     }
@@ -705,11 +705,11 @@ __launch_bounds__(TPB) __global__ void moeTopK(const scalar_t* inputs_after_soft
     cub::ArgMax arg_max;
 
     const int num_rows = gridDim.x;
-    const int block_row = blockIdx.x;
+    const int64_t block_row = blockIdx.x;
     extern __shared__ float topk_value[];
     float byte_sum = 0;
 
-    const int thread_read_offset = blockIdx.x * num_experts;
+    const int64_t thread_read_offset = static_cast<int64_t>(blockIdx.x) * num_experts;
     for (int k_idx = 0; k_idx < k; ++k_idx)
     {
         thread_kvp.key = 0;
@@ -718,13 +718,13 @@ __launch_bounds__(TPB) __global__ void moeTopK(const scalar_t* inputs_after_soft
         cub_kvp inp_kvp;
         for (int expert = threadIdx.x; expert < num_experts; expert += TPB)
         {
-            const int idx = thread_read_offset + expert;
+            const int64_t idx = thread_read_offset + expert;
             inp_kvp.key = expert;
             inp_kvp.value = inputs_after_softmax[idx];
 
             for (int prior_k = 0; prior_k < k_idx; ++prior_k)
             {
-                const int prior_winning_expert = indices[k * block_row + prior_k];
+                const int prior_winning_expert = indices[static_cast<int64_t>(k) * block_row + prior_k];
 
                 if (prior_winning_expert == expert)
                 {
@@ -740,7 +740,7 @@ __launch_bounds__(TPB) __global__ void moeTopK(const scalar_t* inputs_after_soft
         {
             // Ignore experts the node isn't responsible for with expert parallelism
             const int expert = result_kvp.key;
-            const int idx = k * block_row + k_idx;
+            const int64_t idx = static_cast<int64_t>(k) * block_row + k_idx;
             // output[idx] = result_kvp.value;
             topk_value[k_idx] = result_kvp.value;
             byte_sum += result_kvp.value;
@@ -753,7 +753,7 @@ __launch_bounds__(TPB) __global__ void moeTopK(const scalar_t* inputs_after_soft
 
     if (threadIdx.x == 0) {
         for (int k_idx = 0; k_idx < k; ++k_idx) {
-            const int idx = k * block_row + k_idx;
+            const int64_t idx = static_cast<int64_t>(k) * block_row + k_idx;
             output[idx] = topk_value[k_idx] / byte_sum;
         }
     }
@@ -772,13 +772,13 @@ __launch_bounds__(TPB) __global__ void moeTopKSoftmax(const scalar_t* inputs_aft
     cub::ArgMax arg_max;
 
     const int num_rows = gridDim.x;
-    const int block_row = blockIdx.x;
+    const int64_t block_row = blockIdx.x;
 
     extern __shared__ float topk_value[];
     float byte_sum = 0;
     float byte_max = -99999.f;
 
-    const int thread_read_offset = blockIdx.x * num_experts;
+    const int64_t thread_read_offset = static_cast<int64_t>(blockIdx.x) * num_experts;
     for (int k_idx = 0; k_idx < k; ++k_idx)
     {
         thread_kvp.key = 0;
@@ -787,13 +787,13 @@ __launch_bounds__(TPB) __global__ void moeTopKSoftmax(const scalar_t* inputs_aft
         cub_kvp inp_kvp;
         for (int expert = threadIdx.x; expert < num_experts; expert += TPB)
         {
-            const int idx = thread_read_offset + expert;
+            const int64_t idx = thread_read_offset + expert;
             inp_kvp.key = expert;
             inp_kvp.value = inputs_after_softmax[idx];
 
             for (int prior_k = 0; prior_k < k_idx; ++prior_k)
             {
-                const int prior_winning_expert = indices[k * block_row + prior_k];
+                const int prior_winning_expert = indices[static_cast<int64_t>(k) * block_row + prior_k];
 
                 if (prior_winning_expert == expert)
                 {
@@ -810,7 +810,7 @@ __launch_bounds__(TPB) __global__ void moeTopKSoftmax(const scalar_t* inputs_aft
             // Ignore experts the node isn't responsible for with expert parallelism
             const int expert = result_kvp.key;
 
-            const int idx = k * block_row + k_idx;
+            const int64_t idx = static_cast<int64_t>(k) * block_row + k_idx;
             // output[idx] = result_kvp.value;
             topk_value[k_idx] = result_kvp.value;
             indices[idx] = expert;
@@ -829,7 +829,7 @@ __launch_bounds__(TPB) __global__ void moeTopKSoftmax(const scalar_t* inputs_aft
             byte_sum += topk_value[k_idx];
         }
         for (int k_idx = 0; k_idx < k; ++k_idx) {
-            const int idx = k * block_row + k_idx;
+            const int64_t idx = static_cast<int64_t>(k) * block_row + k_idx;
             output[idx] = topk_value[k_idx] / byte_sum;
         }
     }
@@ -1157,9 +1157,9 @@ __global__ void selectTopKSoftmax(
     const int topKSliceStride = 1;
     const int indicesSliceStride = 1;
 
-    const scalar_t* inputSlice = input + blockIdx.x * inputStride;
-    scalar_t* topKSliceOut = topK + blockIdx.x * K;
-    index_t* indicesSliceOut = indices + blockIdx.x * K;
+    const scalar_t* inputSlice = input + static_cast<int64_t>(blockIdx.x) * inputStride;
+    scalar_t* topKSliceOut = topK + static_cast<int64_t>(blockIdx.x) * K;
+    index_t* indicesSliceOut = indices + static_cast<int64_t>(blockIdx.x) * K;
     scalar_t* topKSlice = key_smem;
     index_t* indicesSlice = val_smem;
 
