@@ -91,6 +91,7 @@ __global__ void fused_postprocess_yuv420_Kernel(const float* __restrict inputDat
     int y_stride = width << 1;
     int y_size = y_stride * height << 1;
     int index = blockIdx.x * NUM_THREADS + threadIdx.x;
+    if(index >= u_size) return;
     u_h = index / width;
     u_w = index % width;
     y_h = u_h << 1;

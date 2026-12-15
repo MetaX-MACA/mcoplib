@@ -1,3 +1,4 @@
+#include "../torch_utils.h"
 /*
  * Adapted from
  * https://github.com/NVIDIA/TensorRT-LLM/blob/v0.7.1/cpp/tensorrt_llm/kernels/mixtureOfExperts/moe_kernels.cu
@@ -18,9 +19,6 @@
  * limitations under the License.
  */
 #include <type_traits>
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
 #include "../cuda_compat.h"
 #include "../cub_helpers.h"
 #ifndef USE_ROCM
@@ -32,6 +30,8 @@
 typedef __hip_bfloat16 __nv_bfloat16;
 typedef __hip_bfloat162 __nv_bfloat162;
 #endif
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -208,7 +208,7 @@ void launchDsv4HashTopk(const float* input, float* output, OutIndType* indices,
   // cudaErrorInvalidConfiguration, so attach it only on SM90+ and otherwise
   // launch as a regular kernel (numAttrs = 0).
   cudaLaunchAttribute attr;
-  const bool pdl_ok = at::cuda::getCurrentDeviceProperties()->major >= 9;
+  const bool pdl_ok = get_device_prop()->major >= 9;
   if (pdl_ok) {
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr.val.programmaticStreamSerializationAllowed = 1;
@@ -698,7 +698,7 @@ void topkGatingSoftplusSqrtLauncherHelper(
     // attribute with cudaErrorInvalidConfiguration, so attach it only on SM90+
     // and otherwise launch as a regular kernel (numAttrs = 0).
     cudaLaunchAttribute attrs[1];
-    const bool pdl_ok = at::cuda::getCurrentDeviceProperties()->major >= 9;
+    const bool pdl_ok = get_device_prop()->major >= 9;
     if (pdl_ok) {
       attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
       attrs[0].val.programmaticStreamSerializationAllowed = 1;
@@ -864,15 +864,15 @@ void topkGatingSoftplusSqrtKernelLauncher(
 
 template <typename ComputeType>
 void dispatch_topk_softplus_sqrt_launch(
-    const ComputeType* gating_output, torch::Tensor& topk_weights,
-    torch::Tensor& topk_indices,
-    torch::Tensor& token_expert_indices, int num_tokens,
+    const ComputeType* gating_output, torch::stable::Tensor& topk_weights,
+    torch::stable::Tensor& topk_indices,
+    torch::stable::Tensor& token_expert_indices, int num_tokens,
     int num_experts, int topk, bool renormalize, double routed_scaling_factor,
-    const std::optional<torch::Tensor>& correction_bias,
-    const std::optional<torch::Tensor>& input_ids,
-    const std::optional<torch::Tensor>& tid2eid, cudaStream_t stream,
-    const std::optional<torch::Tensor>& is_padding,
-    const std::optional<torch::Tensor>& bias_vl,
+    const std::optional<torch::stable::Tensor>& correction_bias,
+    const std::optional<torch::stable::Tensor>& input_ids,
+    const std::optional<torch::stable::Tensor>& tid2eid, cudaStream_t stream,
+    const std::optional<torch::stable::Tensor>& is_padding,
+    const std::optional<torch::stable::Tensor>& bias_vl,
     int64_t image_sentinel_lo) {
   const float* bias_ptr = nullptr;
   if (correction_bias.has_value()) {
@@ -881,16 +881,16 @@ void dispatch_topk_softplus_sqrt_launch(
 
   const float* bias_vl_ptr = nullptr;
   if (bias_vl.has_value()) {
-    const torch::Tensor& bias_vl_tensor = bias_vl.value();
-    TORCH_CHECK(input_ids.has_value(),
+    const torch::stable::Tensor& bias_vl_tensor = bias_vl.value();
+    STD_TORCH_CHECK(input_ids.has_value(),
                     "input_ids is required when bias_vl is set");
-    TORCH_CHECK(
-        bias_vl_tensor.scalar_type() == torch::ScalarType::Float,
+    STD_TORCH_CHECK(
+        bias_vl_tensor.scalar_type() == torch::headeronly::ScalarType::Float,
         "bias_vl tensor must be float32");
-    TORCH_CHECK(bias_vl_tensor.dim() == 1, "bias_vl tensor must be 1D");
-    TORCH_CHECK(bias_vl_tensor.size(0) == num_experts,
+    STD_TORCH_CHECK(bias_vl_tensor.dim() == 1, "bias_vl tensor must be 1D");
+    STD_TORCH_CHECK(bias_vl_tensor.size(0) == num_experts,
                     "bias_vl size mismatch, expected: ", num_experts);
-    TORCH_CHECK(bias_vl_tensor.is_contiguous(),
+    STD_TORCH_CHECK(bias_vl_tensor.is_contiguous(),
                     "bias_vl tensor must be contiguous");
     bias_vl_ptr = bias_vl_tensor.const_data_ptr<float>();
   }
@@ -902,27 +902,27 @@ void dispatch_topk_softplus_sqrt_launch(
     
     const bool* is_padding_ptr = nullptr;
     if (is_padding.has_value()) {
-      const torch::Tensor& is_padding_tensor = is_padding.value();
-      TORCH_CHECK(is_padding_tensor.scalar_type() ==
-                          torch::ScalarType::Bool,
+      const torch::stable::Tensor& is_padding_tensor = is_padding.value();
+      STD_TORCH_CHECK(is_padding_tensor.scalar_type() ==
+                          torch::headeronly::ScalarType::Bool,
                       "is_padding tensor must be bool");
-      TORCH_CHECK(is_padding_tensor.dim() == 1,
+      STD_TORCH_CHECK(is_padding_tensor.dim() == 1,
                       "is_padding tensor must be 1D");
-      TORCH_CHECK(is_padding_tensor.size(0) == num_tokens,
+      STD_TORCH_CHECK(is_padding_tensor.size(0) == num_tokens,
                       "is_padding size mismatch, expected: ", num_tokens);
-      TORCH_CHECK(is_padding_tensor.is_contiguous(),
+      STD_TORCH_CHECK(is_padding_tensor.is_contiguous(),
                       "is_padding tensor must be contiguous");
       is_padding_ptr = is_padding_tensor.const_data_ptr<bool>();
     }
 
     if (tid2eid.has_value()) {
-      TORCH_CHECK(input_ids.has_value(),
+      STD_TORCH_CHECK(input_ids.has_value(),
                       "input_ids is required for hash MoE");
-      TORCH_CHECK(
+      STD_TORCH_CHECK(
           input_ids.value().scalar_type() == tid2eid.value().scalar_type(),
           "input_ids and tid2eid must have the same dtype");
       if (tid2eid.value().scalar_type() ==
-          torch::ScalarType::Long) {
+          torch::headeronly::ScalarType::Long) {
         vllm::moe::topkGatingSoftplusSqrtKernelLauncher<OutIndType, ComputeType,
                                                         int64_t>(
             gating_output, topk_weights.mutable_data_ptr<float>(),
@@ -931,8 +931,8 @@ void dispatch_topk_softplus_sqrt_launch(
             bias_ptr, true, input_ids.value().const_data_ptr<int64_t>(),
             tid2eid.value().const_data_ptr<int64_t>(), stream, is_padding_ptr, bias_vl_ptr, image_sentinel_lo);
       } else {
-        TORCH_CHECK(tid2eid.value().scalar_type() ==
-                        torch::ScalarType::Int);
+        STD_TORCH_CHECK(tid2eid.value().scalar_type() ==
+                        torch::headeronly::ScalarType::Int);
         vllm::moe::topkGatingSoftplusSqrtKernelLauncher<OutIndType, ComputeType,
                                                         int>(
             gating_output, topk_weights.mutable_data_ptr<float>(),
@@ -947,7 +947,7 @@ void dispatch_topk_softplus_sqrt_launch(
       // drives the per-row branch, so
       // dispatch the hash-index type on its dtype.
       if (input_ids.value().scalar_type() ==
-          torch::ScalarType::Long) {
+          torch::headeronly::ScalarType::Long) {
         vllm::moe::topkGatingSoftplusSqrtKernelLauncher<OutIndType, ComputeType,
                                                         int64_t>(
             gating_output, topk_weights.mutable_data_ptr<float>(),
@@ -958,7 +958,7 @@ void dispatch_topk_softplus_sqrt_launch(
             bias_vl_ptr, image_sentinel_lo);
       } else {
         STD_TORCH_CHECK(input_ids.value().scalar_type() ==
-                        torch::ScalarType::Int);
+                        torch::headeronly::ScalarType::Int);
         vllm::moe::topkGatingSoftplusSqrtKernelLauncher<OutIndType, ComputeType,
                                                         int>(
             gating_output, topk_weights.mutable_data_ptr<float>(),
@@ -978,56 +978,58 @@ void dispatch_topk_softplus_sqrt_launch(
     }
   };
 
-  if (topk_indices.scalar_type() == torch::ScalarType::Int) {
+  if (topk_indices.scalar_type() == torch::headeronly::ScalarType::Int) {
     launch(topk_indices.mutable_data_ptr<int>());
   } else if (topk_indices.scalar_type() ==
-             torch::ScalarType::UInt32) {
+             torch::headeronly::ScalarType::UInt32) {
     launch(topk_indices.mutable_data_ptr<uint32_t>());
   } else {
     STD_TORCH_CHECK(topk_indices.scalar_type() ==
-                    torch::ScalarType::Long);
+                    torch::headeronly::ScalarType::Long);
     launch(topk_indices.mutable_data_ptr<int64_t>());
   }
 }
 
 void topk_softplus_sqrt(
-    torch::Tensor& topk_weights,          // [num_tokens, topk]
-    torch::Tensor& topk_indices,          // [num_tokens, topk]
-    torch::Tensor& token_expert_indices,  // [num_tokens, topk]
-    torch::Tensor& gating_output,         // [num_tokens, num_experts]
+    torch::stable::Tensor& topk_weights,          // [num_tokens, topk]
+    torch::stable::Tensor& topk_indices,          // [num_tokens, topk]
+    torch::stable::Tensor& token_expert_indices,  // [num_tokens, topk]
+    torch::stable::Tensor& gating_output,         // [num_tokens, num_experts]
     bool renormalize, double routed_scaling_factor,
-    const c10::optional<torch::Tensor>& correction_bias,
-    const c10::optional<torch::Tensor>& input_ids,
-    const c10::optional<torch::Tensor>& tid2eid,
-    const c10::optional<torch::Tensor>& is_padding,
-    const c10::optional<torch::Tensor>& bias_vl,
+    const std::optional<torch::stable::Tensor>& correction_bias,
+    const std::optional<torch::stable::Tensor>& input_ids,
+    const std::optional<torch::stable::Tensor>& tid2eid,
+    const std::optional<torch::stable::Tensor>& is_padding,
+    const std::optional<torch::stable::Tensor>& bias_vl,
     int64_t image_sentinel_lo) {
+  DEBUG_TRACE_PARAMS(topk_weights, topk_indices, token_expert_indices, gating_output, renormalize, routed_scaling_factor, correction_bias, input_ids, tid2eid, is_padding, bias_vl, image_sentinel_lo);
+  DEBUG_DUMP_PARAMS(topk_weights, topk_indices, token_expert_indices, gating_output, renormalize, routed_scaling_factor, correction_bias, input_ids, tid2eid, is_padding, bias_vl, image_sentinel_lo);
   const int num_experts = gating_output.size(-1);
   const auto num_tokens = gating_output.numel() / num_experts;
   const int topk = topk_weights.size(-1);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(gating_output));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const OptionalStableDeviceGuard device_guard(gating_output.device());
+  const cudaStream_t stream = get_current_cuda_stream();
 
-  if (gating_output.scalar_type() == at::ScalarType::Float) {
+  if (gating_output.scalar_type() == torch::headeronly::ScalarType::Float) {
     dispatch_topk_softplus_sqrt_launch<float>(
-        gating_output.data_ptr<float>(), topk_weights, topk_indices,
+        gating_output.mutable_data_ptr<float>(), topk_weights, topk_indices,
         token_expert_indices, num_tokens, num_experts, topk, renormalize,
         routed_scaling_factor, correction_bias, input_ids, tid2eid, stream, is_padding, bias_vl, image_sentinel_lo);
-  } else if (gating_output.scalar_type() == at::ScalarType::Half) {
+  } else if (gating_output.scalar_type() == torch::headeronly::ScalarType::Half) {
     dispatch_topk_softplus_sqrt_launch<__half>(
-        reinterpret_cast<const __half*>(gating_output.data_ptr<at::Half>()),
+        reinterpret_cast<const __half*>(gating_output.const_data_ptr()),
         topk_weights, topk_indices, token_expert_indices, num_tokens,
         num_experts, topk, renormalize, routed_scaling_factor, correction_bias,
         input_ids, tid2eid, stream, is_padding, bias_vl, image_sentinel_lo);
-  } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
+  } else if (gating_output.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
     dispatch_topk_softplus_sqrt_launch<__nv_bfloat16>(
         reinterpret_cast<const __nv_bfloat16*>(
-            gating_output.data_ptr<at::BFloat16>()),
+            gating_output.const_data_ptr()),
         topk_weights, topk_indices, token_expert_indices, num_tokens,
         num_experts, topk, renormalize, routed_scaling_factor, correction_bias,
         input_ids, tid2eid, stream, is_padding, bias_vl, image_sentinel_lo);
   } else {
-    TORCH_CHECK(false, "Unsupported gating_output data type: ",
+    STD_TORCH_CHECK(false, "Unsupported gating_output data type: ",
                 gating_output.scalar_type());
   }
 }

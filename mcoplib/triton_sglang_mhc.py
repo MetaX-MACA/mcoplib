@@ -1371,7 +1371,9 @@ def mhc_fused_post_pre_fma_tilelang(
     cur_residual_out: T.Tensor((num_tokens, hc, hidden_size), T.bfloat16)
 
     hidden_iters_per_thread = (hidden_per_split + n_thr - 1) // n_thr
-    num_warps = n_thr // 32
+    # Match the native warp used by TileLang lane and reduction intrinsics.
+    warp_size = 64 if "metax" in torch.__version__.lower() else 32
+    num_warps = n_thr // warp_size
 
     ENABLE_PDL = is_arch_support_pdl()
 
@@ -1441,7 +1443,7 @@ def mhc_fused_post_pre_fma_tilelang(
         for hidden_iter in T.serial(hidden_iters_per_thread):
             hidden_idx = hidden_split_start + hidden_iter * n_thr + thread_idx
 
-            if hidden_idx < hidden_size:
+            if hidden_iter * n_thr + thread_idx < hidden_per_split and hidden_idx < hidden_size:
                 # Step A: fused post.
                 #
                 # PyTorch equivalent:

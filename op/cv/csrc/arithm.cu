@@ -10,212 +10,84 @@ template <typename T> __device__ __forceinline__ T saturate_cast(int v) { return
 template <typename T> __device__ __forceinline__ T saturate_cast(float v) { return T(v); }
 template <typename T> __device__ __forceinline__ T saturate_cast(double v) { return T(v); }
 
-template <> __device__ __forceinline__ uchar saturate_cast<uchar>(schar v)
+// Narrowing conversions: vendor asm was commented out and every specialisation
+// returned 0.  Implemented as round-to-nearest-even + saturation (cvt.rni.sat.*).
+__device__ __forceinline__ double cv_sat_round(double v, double lo, double hi)
 {
-    uint res = 0;
-    //int vi = v;
-    //asm("cvt.sat.u8.s8 %0, %1;" : "=r"(res) : "r"(vi));
-    return res;
+    if (v != v) return 0.0;
+    double r = rint(v);
+    return r < lo ? lo : (r > hi ? hi : r);
 }
-template <> __device__ __forceinline__ uchar saturate_cast<uchar>(short v)
+__device__ __forceinline__ double cv_sat_trunc(double v, double lo, double hi)
 {
-    uint res = 0;
-    //asm("cvt.sat.u8.s16 %0, %1;" : "=r"(res) : "h"(v));
-    return res;
-}
-template <> __device__ __forceinline__ uchar saturate_cast<uchar>(ushort v)
-{
-    uint res = 0;
-    //asm("cvt.sat.u8.u16 %0, %1;" : "=r"(res) : "h"(v));
-    return res;
-}
-template <> __device__ __forceinline__ uchar saturate_cast<uchar>(int v)
-{
-    uint res = 0;
-    //asm("cvt.sat.u8.s32 %0, %1;" : "=r"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ uchar saturate_cast<uchar>(uint v)
-{
-    uint res = 0;
-    //asm("cvt.sat.u8.u32 %0, %1;" : "=r"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ uchar saturate_cast<uchar>(float v)
-{
-    uint res = 0;
-    //asm("cvt.rni.sat.u8.f32 %0, %1;" : "=r"(res) : "f"(v));
-    return res;
-}
-template <> __device__ __forceinline__ uchar saturate_cast<uchar>(double v)
-{
-    uint res = 0;
-    //asm("cvt.rni.sat.u8.f64 %0, %1;" : "=r"(res) : "d"(v));
-    return res;
+    return v < lo ? lo : (v > hi ? hi : v);
 }
 
-template <> __device__ __forceinline__ schar saturate_cast<schar>(uchar v)
-{
-    uint res = 0;
-    //uint vi = v;
-    //asm("cvt.sat.s8.u8 %0, %1;" : "=r"(res) : "r"(vi));
-    return res;
-}
-template <> __device__ __forceinline__ schar saturate_cast<schar>(short v)
-{
-    uint res = 0;
-    //asm("cvt.sat.s8.s16 %0, %1;" : "=r"(res) : "h"(v));
-    return res;
-}
-template <> __device__ __forceinline__ schar saturate_cast<schar>(ushort v)
-{
-    uint res = 0;
-    //asm("cvt.sat.s8.u16 %0, %1;" : "=r"(res) : "h"(v));
-    return res;
-}
-template <> __device__ __forceinline__ schar saturate_cast<schar>(int v)
-{
-    uint res = 0;
-    //asm("cvt.sat.s8.s32 %0, %1;" : "=r"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ schar saturate_cast<schar>(uint v)
-{
-    uint res = 0;
-    //asm("cvt.sat.s8.u32 %0, %1;" : "=r"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ schar saturate_cast<schar>(float v)
-{
-    uint res = 0;
-    //asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(res) : "f"(v));
-    return res;
-}
-template <> __device__ __forceinline__ schar saturate_cast<schar>(double v)
-{
-    uint res = 0;
-    //asm("cvt.rni.sat.s8.f64 %0, %1;" : "=r"(res) : "d"(v));
-    return res;
-}
+template <> __device__ __forceinline__ uchar saturate_cast<uchar>(schar v)  { return (uchar)cv_sat_trunc((double)v, 0.0, 255.0); }
+template <> __device__ __forceinline__ uchar saturate_cast<uchar>(short v)  { return (uchar)cv_sat_trunc((double)v, 0.0, 255.0); }
+template <> __device__ __forceinline__ uchar saturate_cast<uchar>(ushort v) { return (uchar)cv_sat_trunc((double)v, 0.0, 255.0); }
+template <> __device__ __forceinline__ uchar saturate_cast<uchar>(int v)    { return (uchar)cv_sat_trunc((double)v, 0.0, 255.0); }
+template <> __device__ __forceinline__ uchar saturate_cast<uchar>(uint v)   { return (uchar)cv_sat_trunc((double)v, 0.0, 255.0); }
+template <> __device__ __forceinline__ uchar saturate_cast<uchar>(float v)  { return (uchar)cv_sat_round((double)v, 0.0, 255.0); }
+template <> __device__ __forceinline__ uchar saturate_cast<uchar>(double v) { return (uchar)cv_sat_round(v, 0.0, 255.0); }
 
-template <> __device__ __forceinline__ ushort saturate_cast<ushort>(schar v)
-{
-    ushort res = 0;
-    //int vi = v;
-    //asm("cvt.sat.u16.s8 %0, %1;" : "=h"(res) : "r"(vi));
-    return res;
-}
-template <> __device__ __forceinline__ ushort saturate_cast<ushort>(short v)
-{
-    ushort res = 0;
-    //asm("cvt.sat.u16.s16 %0, %1;" : "=h"(res) : "h"(v));
-    return res;
-}
-template <> __device__ __forceinline__ ushort saturate_cast<ushort>(int v)
-{
-    ushort res = 0;
-    //asm("cvt.sat.u16.s32 %0, %1;" : "=h"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ ushort saturate_cast<ushort>(uint v)
-{
-    ushort res = 0;
-    //asm("cvt.sat.u16.u32 %0, %1;" : "=h"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ ushort saturate_cast<ushort>(float v)
-{
-    ushort res = 0;
-    //asm("cvt.rni.sat.u16.f32 %0, %1;" : "=h"(res) : "f"(v));
-    return res;
-}
-template <> __device__ __forceinline__ ushort saturate_cast<ushort>(double v)
-{
-    ushort res = 0;
-    //asm("cvt.rni.sat.u16.f64 %0, %1;" : "=h"(res) : "d"(v));
-    return res;
-}
+template <> __device__ __forceinline__ schar saturate_cast<schar>(uchar v)  { return (schar)cv_sat_trunc((double)v, -128.0, 127.0); }
+template <> __device__ __forceinline__ schar saturate_cast<schar>(short v)  { return (schar)cv_sat_trunc((double)v, -128.0, 127.0); }
+template <> __device__ __forceinline__ schar saturate_cast<schar>(ushort v) { return (schar)cv_sat_trunc((double)v, -128.0, 127.0); }
+template <> __device__ __forceinline__ schar saturate_cast<schar>(int v)    { return (schar)cv_sat_trunc((double)v, -128.0, 127.0); }
+template <> __device__ __forceinline__ schar saturate_cast<schar>(uint v)   { return (schar)cv_sat_trunc((double)v, -128.0, 127.0); }
+template <> __device__ __forceinline__ schar saturate_cast<schar>(float v)  { return (schar)cv_sat_round((double)v, -128.0, 127.0); }
+template <> __device__ __forceinline__ schar saturate_cast<schar>(double v) { return (schar)cv_sat_round(v, -128.0, 127.0); }
 
-template <> __device__ __forceinline__ short saturate_cast<short>(ushort v)
-{
-    short res = 0;
-    //asm("cvt.sat.s16.u16 %0, %1;" : "=h"(res) : "h"(v));
-    return res;
-}
-template <> __device__ __forceinline__ short saturate_cast<short>(int v)
-{
-    short res = 0;
-    //asm("cvt.sat.s16.s32 %0, %1;" : "=h"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ short saturate_cast<short>(uint v)
-{
-    short res = 0;
-    //asm("cvt.sat.s16.u32 %0, %1;" : "=h"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ short saturate_cast<short>(float v)
-{
-    short res = 0;
-    //asm("cvt.rni.sat.s16.f32 %0, %1;" : "=h"(res) : "f"(v));
-    return res;
-}
-template <> __device__ __forceinline__ short saturate_cast<short>(double v)
-{
-    short res = 0;
-    //asm("cvt.rni.sat.s16.f64 %0, %1;" : "=h"(res) : "d"(v));
-    return res;
-}
+template <> __device__ __forceinline__ ushort saturate_cast<ushort>(schar v)  { return (ushort)cv_sat_trunc((double)v, 0.0, 65535.0); }
+template <> __device__ __forceinline__ ushort saturate_cast<ushort>(short v)  { return (ushort)cv_sat_trunc((double)v, 0.0, 65535.0); }
+template <> __device__ __forceinline__ ushort saturate_cast<ushort>(int v)    { return (ushort)cv_sat_trunc((double)v, 0.0, 65535.0); }
+template <> __device__ __forceinline__ ushort saturate_cast<ushort>(uint v)   { return (ushort)cv_sat_trunc((double)v, 0.0, 65535.0); }
+template <> __device__ __forceinline__ ushort saturate_cast<ushort>(float v)  { return (ushort)cv_sat_round((double)v, 0.0, 65535.0); }
+template <> __device__ __forceinline__ ushort saturate_cast<ushort>(double v) { return (ushort)cv_sat_round(v, 0.0, 65535.0); }
 
-template <> __device__ __forceinline__ int saturate_cast<int>(uint v)
-{
-    int res = 0;
-    //asm("cvt.sat.s32.u32 %0, %1;" : "=r"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ int saturate_cast<int>(float v)
-{
-    return __float2int_rn(v);
-}
-template <> __device__ __forceinline__ int saturate_cast<int>(double v)
-{
-#if CV_CUDEV_ARCH >= 130
-    return __double2int_rn(v);
-#else
-    return saturate_cast<int>((float) v);
-#endif
-}
+template <> __device__ __forceinline__ short saturate_cast<short>(ushort v) { return (short)cv_sat_trunc((double)v, -32768.0, 32767.0); }
+template <> __device__ __forceinline__ short saturate_cast<short>(int v)    { return (short)cv_sat_trunc((double)v, -32768.0, 32767.0); }
+template <> __device__ __forceinline__ short saturate_cast<short>(uint v)   { return (short)cv_sat_trunc((double)v, -32768.0, 32767.0); }
+template <> __device__ __forceinline__ short saturate_cast<short>(float v)  { return (short)cv_sat_round((double)v, -32768.0, 32767.0); }
+template <> __device__ __forceinline__ short saturate_cast<short>(double v) { return (short)cv_sat_round(v, -32768.0, 32767.0); }
 
-template <> __device__ __forceinline__ uint saturate_cast<uint>(schar v)
+template <> __device__ __forceinline__ int saturate_cast<int>(uint v)   { return (int)cv_sat_trunc((double)v, -2147483648.0, 2147483647.0); }
+template <> __device__ __forceinline__ int saturate_cast<int>(float v)  { return (int)cv_sat_round((double)v, -2147483648.0, 2147483647.0); }
+template <> __device__ __forceinline__ int saturate_cast<int>(double v) { return (int)cv_sat_round(v, -2147483648.0, 2147483647.0); }
+
+template <> __device__ __forceinline__ uint saturate_cast<uint>(schar v)  { return (uint)cv_sat_trunc((double)v, 0.0, 4294967295.0); }
+template <> __device__ __forceinline__ uint saturate_cast<uint>(short v)  { return (uint)cv_sat_trunc((double)v, 0.0, 4294967295.0); }
+template <> __device__ __forceinline__ uint saturate_cast<uint>(int v)    { return (uint)cv_sat_trunc((double)v, 0.0, 4294967295.0); }
+template <> __device__ __forceinline__ uint saturate_cast<uint>(float v)  { return (uint)cv_sat_round((double)v, 0.0, 4294967295.0); }
+template <> __device__ __forceinline__ uint saturate_cast<uint>(double v) { return (uint)cv_sat_round(v, 0.0, 4294967295.0); }
+
+// ---- int32 运算溢出保护（2026-12-09）----
+// 原实现直接算 a+b / a-b / a*b：T=int 时先在 32 位里算，溢出后按二进制回绕
+// （例：2000000000 + 2000000000 -> -294967296），之后再做类型转换也救不回来。
+// 下面把 int 的中间量提升到 64 位，再用新增的 saturate_cast(long long) 饱和到目标类型。
+__device__ __forceinline__ long long wide_add(int a, int b) { return (long long)a + (long long)b; }
+__device__ __forceinline__ long long wide_sub(int a, int b) { return (long long)a - (long long)b; }
+__device__ __forceinline__ long long wide_mul(int a, int b) { return (long long)a * (long long)b; }
+
+// 其余类型保持原有的整型提升规则（uchar/ushort/short 提升到 int；float/double 不变）
+template <typename T> __device__ __forceinline__ auto wide_add(T a, T b) -> decltype(a + b) { return a + b; }
+template <typename T> __device__ __forceinline__ auto wide_sub(T a, T b) -> decltype(a - b) { return a - b; }
+template <typename T> __device__ __forceinline__ auto wide_mul(T a, T b) -> decltype(a * b) { return a * b; }
+
+// 64 位中间量的饱和转换（只有 int32 路径会用到）
+template <typename T> __device__ __forceinline__ T saturate_cast(long long v) { return (T)v; }
+template <> __device__ __forceinline__ uchar  saturate_cast<uchar>(long long v)  { return (uchar)cv_sat_trunc((double)v, 0.0, 255.0); }
+template <> __device__ __forceinline__ schar  saturate_cast<schar>(long long v)  { return (schar)cv_sat_trunc((double)v, -128.0, 127.0); }
+template <> __device__ __forceinline__ ushort saturate_cast<ushort>(long long v) { return (ushort)cv_sat_trunc((double)v, 0.0, 65535.0); }
+template <> __device__ __forceinline__ short  saturate_cast<short>(long long v)  { return (short)cv_sat_trunc((double)v, -32768.0, 32767.0); }
+template <> __device__ __forceinline__ int saturate_cast<int>(long long v)
 {
-    uint res = 0;
-    //int vi = v;
-    //asm("cvt.sat.u32.s8 %0, %1;" : "=r"(res) : "r"(vi));
-    return res;
+    return v > 2147483647LL ? 2147483647 : (v < -2147483647LL - 1 ? (-2147483647 - 1) : (int)v);
 }
-template <> __device__ __forceinline__ uint saturate_cast<uint>(short v)
+template <> __device__ __forceinline__ uint saturate_cast<uint>(long long v)
 {
-    uint res = 0;
-    //asm("cvt.sat.u32.s16 %0, %1;" : "=r"(res) : "h"(v));
-    return res;
-}
-template <> __device__ __forceinline__ uint saturate_cast<uint>(int v)
-{
-    uint res = 0;
-    //asm("cvt.sat.u32.s32 %0, %1;" : "=r"(res) : "r"(v));
-    return res;
-}
-template <> __device__ __forceinline__ uint saturate_cast<uint>(float v)
-{
-    return __float2uint_rn(v);
-}
-template <> __device__ __forceinline__ uint saturate_cast<uint>(double v)
-{
-#if CV_CUDEV_ARCH >= 130
-    return __double2uint_rn(v);
-#else
-    return saturate_cast<uint>((float) v);
-#endif
+    return v > 4294967295LL ? 4294967295u : (v < 0 ? 0u : (uint)v);
 }
 
 template <typename _Arg, typename _Result> struct unary_function
@@ -235,7 +107,7 @@ template <typename T, typename D> struct AddOp1 : binary_function<T, T, D>
 {
     __device__ __forceinline__ D operator ()(T a, T b) const
     {
-        return saturate_cast<D>(a + b);
+        return saturate_cast<D>(wide_add(a, b));
     }
 };
 
@@ -243,7 +115,7 @@ template <typename T, typename D> struct SubOp1 : binary_function<T, T, D>
 {
     __device__ __forceinline__ D operator ()(T a, T b) const
     {
-        return saturate_cast<D>(a - b);
+        return saturate_cast<D>(wide_sub(a, b));
     }
 };
 
@@ -296,7 +168,7 @@ template<typename T> struct noteq
 };
 
 template<typename T, typename D, class Op>
-__global__ void arithm_no_mask_kernel_no_padding(const T* __restrict input0, const T* __restrict input1, D* __restrict dst, const Op &op, int64_t num_elems)
+__global__ void arithm_no_mask_kernel_no_padding(const T* __restrict input0, const T* __restrict input1, D* __restrict dst, const Op op, int64_t num_elems)
 {
     constexpr int N = 16 / sizeof(T);
     int64_t index = (blockIdx.x * blockDim.x + threadIdx.x) * N;
@@ -316,12 +188,12 @@ __global__ void arithm_no_mask_kernel_no_padding(const T* __restrict input0, con
             reg_dst[i] = op(ptr_reg_input0[i], ptr_reg_input1[i]);
         }
         D* ptr_dst = dst + index;
-        copy<sizeof(D)*N>((void*)ptr_dst, (void*)reg_dst);
+        copy<sizeof(D)*N>((void*)reg_dst, (void*)ptr_dst);
     }
 }
 
 template<typename T, typename D, class Op>
-__global__ void arithm_mask_kernel_no_padding(const T* __restrict input0, const T* __restrict input1, const unsigned char* __restrict mask, D* __restrict dst, const Op &op, int64_t num_elems) 
+__global__ void arithm_mask_kernel_no_padding(const T* __restrict input0, const T* __restrict input1, const unsigned char* __restrict mask, D* __restrict dst, const Op op, int64_t num_elems) 
 {
     constexpr int N = 16 / sizeof(T);
     int64_t index = (blockIdx.x * blockDim.x + threadIdx.x) * N;
@@ -340,15 +212,15 @@ __global__ void arithm_mask_kernel_no_padding(const T* __restrict input0, const 
         D reg_dst[N];
         D* ptr_dst = dst + index;
         unsigned char reg_mask[N];
-        copy<N>((void*)reg_mask, (void*)(mask + index));
-        copy<sizeof(D)*N>((void*)reg_dst, (void*)ptr_dst);
+        copy<N>((void*)(mask + index), (void*)reg_mask);
+        copy<sizeof(D)*N>((void*)ptr_dst, (void*)reg_dst);
         #pragma unroll N
         for(int i = 0; i < N; i++) {
             if(reg_mask[i]) {
                 reg_dst[i] = op(ptr_reg_input0[i], ptr_reg_input1[i]);
             }
         }
-        copy<sizeof(D)*N>((void*)ptr_dst, (void*)reg_dst);
+        copy<sizeof(D)*N>((void*)reg_dst, (void*)ptr_dst);
     }
 }
 
@@ -564,7 +436,7 @@ template <typename T, typename D> struct Mul : binary_function<T, T, D>
 {
     __device__ __forceinline__ D operator ()(T a, T b) const
     {
-        return saturate_cast<D>(a * b);
+        return saturate_cast<D>(wide_mul(a, b));
     }
 };
 
@@ -590,6 +462,7 @@ void MulOp(const T* __restrict input0, const T* __restrict input1, D* __restrict
         arithm_no_mask_kernel_no_padding<T, D, Mul<T,D>><<<gridsize, num_threads, 0, stream>>>(input0, input1, dst, op, num_elems);
     } else {
         MulScale<T, S, D> op;
+        op.scale = (S)scale;
         arithm_no_mask_kernel_no_padding<T, D, MulScale<T,S,D>><<<gridsize, num_threads, 0, stream>>>(input0, input1, dst, op, num_elems);
     }
 }

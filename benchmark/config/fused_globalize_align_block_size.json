@@ -1,0 +1,13 @@
+{
+  "device_id": 0,
+  "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+  "num_tokens": [1, 128, 1024, 4096],
+  "top_k": [8, 16],
+  "num_experts": [28, 128],
+  "block_size": [64],
+  "invalid_id_ratio": 0.05,
+  "scatter_idx": [false, true],
+  "dtype": "int64",
+  "seed": 42,
+  "samples": 100
+}

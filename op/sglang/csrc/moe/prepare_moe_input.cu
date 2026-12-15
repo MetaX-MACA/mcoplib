@@ -13,87 +13,150 @@ struct alignas(16) AlignedArray {
 };
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
-constexpr uint64_t THREADS_PER_EXPERT = 512;
+// ---------------------------------------------------------------------------
+// The three passes below replace a per-expert-block formulation in which every
+// one of the `num_experts` blocks re-scanned the whole `topk_ids` array, i.e.
+// two O(num_experts * numel) passes, plus a single-threaded prefix sum that
+// cost ~0.27us per expert.  They are now:
+//   1. moe_count_experts  - one streaming pass, per-block shared histogram
+//   2. moe_expert_offsets - one block, parallel prefix sum over the histogram
+//   3. moe_scatter_experts- one streaming pass, atomic slot reservation
+// so the whole operator is O(numel + num_experts).
+// ---------------------------------------------------------------------------
 
-__global__ void compute_problem_sizes(
-    const int* __restrict__ topk_ids,
-    int32_t* problem_sizes1,
-    int32_t* problem_sizes2,
-    int32_t* atomic_buffer,
+constexpr int MOE_HIST_THREADS = 256;
+constexpr int MOE_HIST_ITEMS_PER_THREAD = 8;
+// 32 KiB of int32 histogram; larger expert counts take the global-atomic
+// fallback below.  unit_test/test_prepare_moe_input.py:LARGE_EXPERT_COUNTS
+// covers both sides of this boundary - keep them in sync.
+constexpr int MOE_MAX_SMEM_EXPERTS = 8192;
+constexpr int MOE_OFFSET_THREADS = 256;
+constexpr int MOE_SCATTER_ITEMS_PER_THREAD = 4;
+
+__global__ void moe_count_experts(
+    const int32_t* __restrict__ topk_ids,
+    int32_t* __restrict__ counts,
     const int64_t topk_length,
-    const int64_t n,
-    const int64_t k) {
-  int expert_id = blockIdx.x;
+    const int num_experts,
+    const bool use_smem) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-  int occurrences = 0;
-  for (int i = threadIdx.x; i < topk_length; i += THREADS_PER_EXPERT) {
-    occurrences += (topk_ids[i] == expert_id);
+  if (use_smem) {
+    extern __shared__ int32_t shist[];
+    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) shist[e] = 0;
+    __syncthreads();
+
+    for (int64_t i = start; i < topk_length; i += stride) {
+      atomicAdd(&shist[topk_ids[i]], 1);
+    }
+    __syncthreads();
+
+    for (int e = threadIdx.x; e < num_experts; e += blockDim.x) {
+      const int32_t c = shist[e];
+      if (c != 0) atomicAdd(&counts[e], c);
+    }
+  } else {
+    // Very large expert counts: skip shared memory, still a single pass.
+    for (int64_t i = start; i < topk_length; i += stride) {
+      atomicAdd(&counts[topk_ids[i]], 1);
+    }
   }
-  atomicAdd(&atomic_buffer[expert_id], occurrences);
+}
+
+// Single block: exclusive prefix sum of the per-expert counts.  Writes the
+// expert offsets, the blockscale offsets, the problem sizes, and turns the
+// count buffer into the slot cursor used by moe_scatter_experts.
+__global__ void moe_expert_offsets(
+    int32_t* __restrict__ counts,
+    int32_t* __restrict__ expert_offsets,
+    int32_t* __restrict__ blockscale_offsets,
+    int32_t* __restrict__ problem_sizes1,
+    int32_t* __restrict__ problem_sizes2,
+    const int num_experts,
+    const int64_t n,
+    const int64_t k,
+    const bool has_blockscale) {
+  __shared__ int32_t s_sum[MOE_OFFSET_THREADS];
+  __shared__ int32_t s_rsum[MOE_OFFSET_THREADS];
+  __shared__ int32_t s_total;
+  __shared__ int32_t s_rtotal;
+
+  const int t = threadIdx.x;
+  const int chunk = (num_experts + MOE_OFFSET_THREADS - 1) / MOE_OFFSET_THREADS;
+  const int lo = t * chunk;
+  const int hi = min(num_experts, lo + chunk);
+
+  int32_t sum = 0;
+  int32_t rsum = 0;
+  for (int e = lo; e < hi; ++e) {
+    const int32_t c = counts[e];
+    sum += c;
+    rsum += (c + (128 - 1)) / 128 * 128;
+  }
+  s_sum[t] = sum;
+  s_rsum[t] = rsum;
   __syncthreads();
 
-  if (threadIdx.x == 0) {
-    int final_occurrences = atomic_buffer[expert_id];
-    problem_sizes1[expert_id * 3] = final_occurrences;
-    problem_sizes1[expert_id * 3 + 1] = static_cast<int32_t>(2 * n);
-    problem_sizes1[expert_id * 3 + 2] = static_cast<int32_t>(k);
-    problem_sizes2[expert_id * 3] = final_occurrences;
-    problem_sizes2[expert_id * 3 + 1] = static_cast<int32_t>(k);
-    problem_sizes2[expert_id * 3 + 2] = static_cast<int32_t>(n);
+#pragma unroll
+  for (int step = 1; step < MOE_OFFSET_THREADS; step <<= 1) {
+    const int32_t v = (t >= step) ? s_sum[t - step] : 0;
+    const int32_t w = (t >= step) ? s_rsum[t - step] : 0;
+    __syncthreads();
+    s_sum[t] += v;
+    s_rsum[t] += w;
+    __syncthreads();
+  }
+
+  int32_t offset = s_sum[t] - sum;
+  int32_t rounded_offset = s_rsum[t] - rsum;
+  if (t == MOE_OFFSET_THREADS - 1) {
+    s_total = s_sum[t];
+    s_rtotal = s_rsum[t];
+  }
+
+  for (int e = lo; e < hi; ++e) {
+    const int32_t c = counts[e];
+    counts[e] = offset;  // becomes the atomic slot cursor
+    expert_offsets[e] = offset;
+    problem_sizes1[e * 3] = c;
+    problem_sizes1[e * 3 + 1] = static_cast<int32_t>(2 * n);
+    problem_sizes1[e * 3 + 2] = static_cast<int32_t>(k);
+    problem_sizes2[e * 3] = c;
+    problem_sizes2[e * 3 + 1] = static_cast<int32_t>(k);
+    problem_sizes2[e * 3 + 2] = static_cast<int32_t>(n);
+    offset += c;
+    if (has_blockscale) {
+      blockscale_offsets[e] = rounded_offset;
+      rounded_offset += (c + (128 - 1)) / 128 * 128;
+    }
+  }
+  __syncthreads();
+  if (t == 0) {
+    expert_offsets[num_experts] = s_total;
+    if (has_blockscale) blockscale_offsets[num_experts] = s_rtotal;
   }
 }
 
-__global__ void compute_expert_offsets(
-    const int32_t* __restrict__ problem_sizes1,
-    int32_t* expert_offsets,
-    int32_t* atomic_buffer,
-    const int64_t num_experts) {
-  int32_t tot_offset = 0;
-  expert_offsets[0] = 0;
-  for (int i = 0; i < num_experts; ++i) {
-    atomic_buffer[i] = tot_offset;
-    tot_offset += problem_sizes1[i * 3];
-    expert_offsets[i + 1] = tot_offset;
-  }
-}
-
-__global__ void compute_expert_blockscale_offsets(
-    const int32_t* __restrict__ problem_sizes1,
-    int32_t* expert_offsets,
-    int32_t* blockscale_offsets,
-    int32_t* atomic_buffer,
-    const int64_t num_experts) {
-  int32_t tot_offset = 0;
-  int32_t tot_rounded_offset = 0;
-  expert_offsets[0] = 0;
-  blockscale_offsets[0] = 0;
-  for (int i = 0; i < num_experts; ++i) {
-    atomic_buffer[i] = tot_offset;
-    int num_tokens = problem_sizes1[i * 3];
-    int rounded_num_tokens = (num_tokens + (128 - 1)) / 128 * 128;
-    tot_offset += num_tokens;
-    tot_rounded_offset += rounded_num_tokens;
-    expert_offsets[i + 1] = tot_offset;
-    blockscale_offsets[i + 1] = tot_rounded_offset;
-  }
-}
-
-__global__ void compute_arg_sorts(
+// Within-expert order is implementation defined (the reference simply requires
+// each expert's slots to be the contiguous range given by expert_offsets), so
+// a plain atomic reservation is enough.
+__global__ void moe_scatter_experts(
     const int32_t* __restrict__ topk_ids,
-    int32_t* input_permutation,
-    int32_t* output_permutation,
-    int32_t* atomic_buffer,
+    int32_t* __restrict__ input_permutation,
+    int32_t* __restrict__ output_permutation,
+    int32_t* __restrict__ cursor,
     const int64_t topk_length,
     const int64_t topk) {
-  int expert_id = blockIdx.x;
-
-  for (int i = threadIdx.x; i < topk_length; i += THREADS_PER_EXPERT) {
-    if (topk_ids[i] == expert_id) {
-      int start = atomicAdd(&atomic_buffer[expert_id], 1);
-      input_permutation[start] = i / topk;
-      output_permutation[i] = start;
-    }
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < topk_length; i += stride) {
+    const int slot = atomicAdd(&cursor[topk_ids[i]], 1);
+    output_permutation[i] = slot;
+    input_permutation[slot] = static_cast<int32_t>(i / topk);
   }
 }
 
@@ -112,38 +175,51 @@ void get_moe_prepare_input_caller(
   auto options_int32 = torch::TensorOptions().dtype(torch::kInt32).device(topk_ids.device());
   torch::Tensor atomic_buffer = torch::zeros(num_experts, options_int32);
 
-  uint32_t num_threads = static_cast<uint32_t>(min(THREADS_PER_EXPERT, topk_ids.numel()));
-  uint32_t num_blocks = static_cast<uint32_t>(num_experts);
+  const int64_t numel = topk_ids.numel();
+  const int num_experts_i = static_cast<int>(num_experts);
+  const bool use_smem = num_experts_i <= MOE_MAX_SMEM_EXPERTS;
 
-  compute_problem_sizes<<<num_blocks, num_threads, 0, stream>>>(
-      static_cast<const int32_t*>(topk_ids.data_ptr()),
+  // Pass 1: histogram of the routing decisions.
+  {
+    const int64_t items_per_block = MOE_HIST_THREADS * MOE_HIST_ITEMS_PER_THREAD;
+    int64_t blocks = (numel + items_per_block - 1) / items_per_block;
+    blocks = std::max<int64_t>(1, std::min<int64_t>(blocks, 1024));
+    const size_t smem = use_smem ? num_experts_i * sizeof(int32_t) : 0;
+    moe_count_experts<<<static_cast<uint32_t>(blocks), MOE_HIST_THREADS, smem, stream>>>(
+        static_cast<const int32_t*>(topk_ids.data_ptr()),
+        static_cast<int32_t*>(atomic_buffer.data_ptr()),
+        numel,
+        num_experts_i,
+        use_smem);
+  }
+
+  // Pass 2: offsets / problem sizes / slot cursors.
+  moe_expert_offsets<<<1, MOE_OFFSET_THREADS, 0, stream>>>(
+      static_cast<int32_t*>(atomic_buffer.data_ptr()),
+      static_cast<int32_t*>(expert_offsets.data_ptr()),
+      blockscale_offsets.has_value()
+          ? static_cast<int32_t*>(blockscale_offsets.value().data_ptr())
+          : nullptr,
       static_cast<int32_t*>(problem_sizes1.data_ptr()),
       static_cast<int32_t*>(problem_sizes2.data_ptr()),
-      static_cast<int32_t*>(atomic_buffer.data_ptr()),
-      topk_ids.numel(),
+      num_experts_i,
       n,
-      k);
-  if (blockscale_offsets.has_value()) {
-    compute_expert_blockscale_offsets<<<1, 1, 0, stream>>>(
-        static_cast<const int32_t*>(problem_sizes1.data_ptr()),
-        static_cast<int32_t*>(expert_offsets.data_ptr()),
-        static_cast<int32_t*>(blockscale_offsets.value().data_ptr()),
+      k,
+      blockscale_offsets.has_value());
+
+  // Pass 3: scatter tokens into their expert-major slots.
+  {
+    const int64_t items_per_block = MOE_HIST_THREADS * MOE_SCATTER_ITEMS_PER_THREAD;
+    int64_t blocks = (numel + items_per_block - 1) / items_per_block;
+    blocks = std::max<int64_t>(1, std::min<int64_t>(blocks, 1024));
+    moe_scatter_experts<<<static_cast<uint32_t>(blocks), MOE_HIST_THREADS, 0, stream>>>(
+        static_cast<const int32_t*>(topk_ids.data_ptr()),
+        static_cast<int32_t*>(input_permutation.data_ptr()),
+        static_cast<int32_t*>(output_permutation.data_ptr()),
         static_cast<int32_t*>(atomic_buffer.data_ptr()),
-        num_experts);
-  } else {
-    compute_expert_offsets<<<1, 1, 0, stream>>>(
-        static_cast<const int32_t*>(problem_sizes1.data_ptr()),
-        static_cast<int32_t*>(expert_offsets.data_ptr()),
-        static_cast<int32_t*>(atomic_buffer.data_ptr()),
-        num_experts);
+        numel,
+        topk_ids.size(1));
   }
-  compute_arg_sorts<<<num_blocks, num_threads, 0, stream>>>(
-      static_cast<const int32_t*>(topk_ids.data_ptr()),
-      static_cast<int32_t*>(input_permutation.data_ptr()),
-      static_cast<int32_t*>(output_permutation.data_ptr()),
-      static_cast<int32_t*>(atomic_buffer.data_ptr()),
-      topk_ids.numel(),
-      topk_ids.size(1));
 }
 
 void prepare_moe_input(
@@ -157,6 +233,8 @@ void prepare_moe_input(
     const int64_t num_experts,
     const int64_t n,
     const int64_t k) {
+  DEBUG_TRACE_PARAMS(topk_ids, expert_offsets, blockscale_offsets, problem_sizes1, problem_sizes2, input_permutation, output_permutation, num_experts, n, k);
+  DEBUG_DUMP_PARAMS(topk_ids, expert_offsets, blockscale_offsets, problem_sizes1, problem_sizes2, input_permutation, output_permutation, num_experts, n, k);
   TORCH_CHECK(topk_ids.dtype() == torch::kInt32);
   get_moe_prepare_input_caller(
       topk_ids,
@@ -257,6 +335,8 @@ void shuffle_rows_caller(
 }
 
 void shuffle_rows(const torch::Tensor& input_tensor, const torch::Tensor& dst2src_map, torch::Tensor& output_tensor) {
+  DEBUG_TRACE_PARAMS(input_tensor, dst2src_map, output_tensor);
+  DEBUG_DUMP_PARAMS(input_tensor, dst2src_map, output_tensor);
   shuffle_rows_caller(input_tensor, dst2src_map, output_tensor);
   return;
 }
@@ -394,5 +474,7 @@ void apply_shuffle_mul_sum(
     torch::Tensor& output,
     const torch::Tensor& permutation,
     const std::optional<torch::Tensor>& factors) {
+  DEBUG_TRACE_PARAMS(input, output, permutation, factors);
+  DEBUG_DUMP_PARAMS(input, output, permutation, factors);
   get_apply_shuffle_mul_sum_caller(input, output, permutation, factors);
 }

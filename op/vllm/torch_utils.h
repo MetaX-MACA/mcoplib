@@ -6,13 +6,13 @@
 #include <torch/csrc/stable/tensor.h>
 #include <torch/headeronly/util/shim_utils.h>
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
+#include <torch/csrc/stable/macros.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -76,17 +76,51 @@ inline cudaDeviceProp* get_device_prop() {
 // Utility to get the current CUDA stream for a given device using stable APIs.
 // Returns a cudaStream_t for use in kernel launches.
 inline cudaStream_t get_current_cuda_stream(int32_t device_index = -1) {
-  if (device_index == -1){
-    return at::cuda::getCurrentCUDAStream();
-  }else{
-    return at::cuda::getCurrentCUDAStream(device_index);
+  if (device_index < 0) {
+    device_index = torch::stable::accelerator::getCurrentDeviceIndex();
   }
-  
+  void* stream = nullptr;
+  TORCH_ERROR_CODE_CHECK(
+      aoti_torch_get_current_cuda_stream(device_index, &stream));
+  return reinterpret_cast<cudaStream_t>(stream);
 }
 
-// Utility to get the current cuBLAS handle using stable APIs.
-// inline cublasHandle_t get_current_cuda_blas_handle() {
-//   void* blas_handle_ptr = nullptr;
-//   TORCH_ERROR_CODE_CHECK(torch_get_current_cuda_blas_handle(&blas_handle_ptr));
-//   return reinterpret_cast<cublasHandle_t>(blas_handle_ptr);
-// }
+inline cublasHandle_t get_current_cuda_blas_handle() {
+  void* handle = nullptr;
+  TORCH_ERROR_CODE_CHECK(torch_get_current_cuda_blas_handle(&handle));
+  return reinterpret_cast<cublasHandle_t>(handle);
+}
+
+inline cudaDeviceProp* get_device_prop(int32_t device_index) {
+  if (device_index < 0) return get_device_prop();
+  initDeviceVectors();
+  STD_TORCH_CHECK(device_index >= 0 &&
+                      static_cast<size_t>(device_index) < device_properties.size(),
+                  "CUDA device index out of range: ", device_index);
+  std::call_once(device_flags[device_index], initDeviceProperty, device_index);
+  return &device_properties[device_index];
+}
+
+class OptionalStableDeviceGuard {
+ public:
+  explicit OptionalStableDeviceGuard(int device_index) {
+    if (device_index >= 0) guard_.emplace(device_index);
+  }
+  explicit OptionalStableDeviceGuard(const torch::stable::Device& device) {
+    if (device.is_cuda()) {
+      guard_.emplace(device.index() >= 0
+                         ? device.index()
+                         : torch::stable::accelerator::getCurrentDeviceIndex());
+    }
+  }
+  explicit OptionalStableDeviceGuard(
+      const std::optional<torch::stable::Device>& device) {
+    if (device && device->is_cuda()) {
+      guard_.emplace(device->index() >= 0
+                         ? device->index()
+                         : torch::stable::accelerator::getCurrentDeviceIndex());
+    }
+  }
+ private:
+  std::optional<torch::stable::accelerator::DeviceGuard> guard_;
+};

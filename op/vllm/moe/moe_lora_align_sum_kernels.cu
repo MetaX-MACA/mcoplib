@@ -1,16 +1,15 @@
+#include "../torch_utils.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
 
-#include <ATen/ATen.h>
-#include <ATen/cuda/Atomic.cuh>
 
 #include "../cuda_compat.h"
 #include "../dispatch_utils.h"
 #include "core/math.hpp"
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -125,42 +124,43 @@ __global__ void moe_lora_align_sum_kernel(
 }
 
 void moe_lora_align_block_size(
-    torch::Tensor topk_ids, torch::Tensor token_lora_mapping,
+    torch::stable::Tensor topk_ids, torch::stable::Tensor token_lora_mapping,
     int64_t num_experts, int64_t block_size, int64_t max_loras,
     int64_t max_num_tokens_padded, int64_t max_num_m_blocks,
-    torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
-    torch::Tensor num_tokens_post_pad, torch::Tensor adapter_enabled,
-    torch::Tensor lora_ids, std::optional<torch::Tensor> maybe_expert_map) {
+    torch::stable::Tensor sorted_token_ids, torch::stable::Tensor expert_ids,
+    torch::stable::Tensor num_tokens_post_pad, torch::stable::Tensor adapter_enabled,
+    torch::stable::Tensor lora_ids, std::optional<torch::stable::Tensor> maybe_expert_map) {
+  DEBUG_TRACE_PARAMS(topk_ids, token_lora_mapping, num_experts, block_size, max_loras, max_num_tokens_padded, max_num_m_blocks, sorted_token_ids, expert_ids, num_tokens_post_pad, adapter_enabled, lora_ids, maybe_expert_map);
+  DEBUG_DUMP_PARAMS(topk_ids, token_lora_mapping, num_experts, block_size, max_loras, max_num_tokens_padded, max_num_m_blocks, sorted_token_ids, expert_ids, num_tokens_post_pad, adapter_enabled, lora_ids, maybe_expert_map);
   const int topk_num = topk_ids.size(1);
 
-  TORCH_CHECK(block_size > 0, "block_size should be greater than 0. ");
+  STD_TORCH_CHECK(block_size > 0, "block_size should be greater than 0. ");
 
   int device_max_shared_mem;
-  auto dev = topk_ids.get_device();
+  auto dev = topk_ids.get_device_index();
   cudaDeviceGetAttribute(&device_max_shared_mem,
                          cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = get_current_cuda_stream();
 
   const int32_t num_thread = min((int32_t)num_experts, 64);  // WARP_SIZE,
   
-  TORCH_CHECK(num_thread <= 128,
+  STD_TORCH_CHECK(num_thread <= 128,
               "num_thread must be less than 1024, "
               "and fallback is not implemented yet.");
-  auto options_int =
-      torch::TensorOptions().dtype(torch::kInt).device(topk_ids.device());
+
   bool has_expert_map = maybe_expert_map.has_value();
-  torch::Tensor expert_map;
+  torch::stable::Tensor expert_map;
   if (has_expert_map) {
     expert_map = maybe_expert_map.value();
   } else {
-    expert_map = torch::empty({0}, options_int);
+    expert_map = torch::stable::empty({0}, torch::headeronly::ScalarType::Int, topk_ids.device());
   }
 
   const int32_t shared_mem = (num_thread + 1) * num_experts * sizeof(int32_t) +
                              (num_experts + 1) * sizeof(int32_t);
   //printf("moe_lora_align_block_size ====>%ld num_thread:%ld num_experts:%lld \n", shared_mem, num_thread, num_experts);
   if (shared_mem > device_max_shared_mem) {
-    TORCH_CHECK(false,
+    STD_TORCH_CHECK(false,
                 "Shared memory usage exceeds device limit, and global memory "
                 "fallback is not implemented yet.");
   }
@@ -169,15 +169,15 @@ void moe_lora_align_block_size(
       topk_ids.scalar_type(), "moe_lora_align_sum_kernel", [&] {
         dim3 blockDim(num_thread);
         auto kernel = moe_lora_align_sum_kernel<scalar_t, int32_t>;
-        AT_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+        STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
             (void*)kernel, shared_mem));
         kernel<<<max_loras, blockDim, shared_mem, stream>>>(
-            topk_ids.data_ptr<scalar_t>(),
-            token_lora_mapping.data_ptr<int32_t>(), block_size, num_experts,
+            topk_ids.mutable_data_ptr<scalar_t>(),
+            token_lora_mapping.mutable_data_ptr<int32_t>(), block_size, num_experts,
             max_loras, topk_ids.numel(), max_num_tokens_padded,
-            max_num_m_blocks, sorted_token_ids.data_ptr<int32_t>(),
-            expert_ids.data_ptr<int32_t>(), topk_num,
-            num_tokens_post_pad.data_ptr<int32_t>(),
-            adapter_enabled.data_ptr<int32_t>(), lora_ids.data_ptr<int32_t>());
+            max_num_m_blocks, sorted_token_ids.mutable_data_ptr<int32_t>(),
+            expert_ids.mutable_data_ptr<int32_t>(), topk_num,
+            num_tokens_post_pad.mutable_data_ptr<int32_t>(),
+            adapter_enabled.mutable_data_ptr<int32_t>(), lora_ids.mutable_data_ptr<int32_t>());
       });
 }

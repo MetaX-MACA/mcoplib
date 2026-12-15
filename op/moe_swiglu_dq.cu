@@ -4,6 +4,7 @@
 #include <torch/torch.h>
 #include <cub/cub.cuh>
 #include <maca_fp8.h>
+#include <type_traits>
 #include "../kernel/utils.h"
 #include "mcoplib_ops_params_info.hpp"
 #include "mcoplib_ops_params_dump.hpp"
@@ -66,24 +67,21 @@ __device__ __forceinline__ void copy_data<32>(const void* local, void* data)
 // Token-centric fast path for C600U (MetaX).
 //
 //   - One 64-lane warp processes ONE routed token row (H = hidden_size).
-//   - Each lane vector-loads VPT float4 chunks (N=8 bf16 each) of gate and up,
+//   - Each lane vector-loads VPT chunks (4 or 8 elements each) of gate and up,
 //     computes silu(gate)*up*smooth_scale, keeps the fp32 result in registers
 //     (reg_g[VPT][N]), reduces |absmax| with a pure 64-lane warp shuffle
 //     (intra-16 fast steps + cross-group), then quantizes to int8 OR fp8-e4m3
 //     straight from registers without shared-memory reduction.
 //   - Grid = ceil(num_routed / (WPB*RPW)) blocks -> floods all APs for large T,
 //     unlike the old (experts, sm/experts) = 32-block launch.
-//   - Row -> expert mapping: block caches the (<=128) expert start offsets in
-//     shared memory once, then each warp uses binary search to find the correct
-//     smooth_scale row. (ep_size=1 -> 128 local experts.)
+//   - float2 uses one row per warp and counts matching expert offsets with
+//     a warp ballot. float4 caches offsets per block for multi-row processing.
 //
 //   Requires H % (64*N) == 0 (H=1536, N=8 -> VPT=3). Both int8 and fp8 write
 //   1 byte/element, so their logical input/output byte counts are identical.
 // ==========================================================================
 
 #define WARP 64
-// max local experts across all supported ep_size values (ep_size=1 -> 128)
-#define MAX_LOCAL_EXPERTS 128
 
 // 64-lane full-warp absmax reduction: fast intra-16 steps then merge 4 groups
 // via broadcast reads (xor across 16-groups is the slow path but only 2 steps).
@@ -110,36 +108,47 @@ __global__ void __launch_bounds__(WARP * WPB, 4) silu_and_mul_quant_tokencentric
     const int32_t* __restrict__ expert_token_start,
     int total_experts_num, int64_t hidden_size, int num_routed)
 {
-    constexpr int N = sizeof(VT) / sizeof(T);      // elems per float4 load (8)
+    constexpr int N = sizeof(VT) / sizeof(T);
+    static_assert(N == 8 || (IS_FP8 && N == 4));
     constexpr float QMAX     = IS_FP8 ? 448.0f : 127.0f;
     constexpr float INV_QMAX = IS_FP8 ? (1.0f / 448.0f) : 0.0078740157f; // 1/127
     const int warp_id = threadIdx.x >> 6;          // 0..WPB-1
     const int lane = threadIdx.x & (WARP - 1);     // 0..63
     const int64_t row0 = ((int64_t)(blockIdx.x) * WPB + warp_id) * RPW;
 
-    // cache expert start offsets in shared mem (<=128 experts)
-    __shared__ int32_t s_start[MAX_LOCAL_EXPERTS];
-    for (int i = threadIdx.x; i < total_experts_num; i += blockDim.x)
-        s_start[i] = expert_token_start[i];
-    __syncthreads();
-
-    if (row0 >= num_routed) return;
-
     const int64_t hidden_size2 = hidden_size << 1;
+    extern __shared__ int32_t s_start[];
+    int e;
+    int next_bnd = num_routed;
+    if constexpr (N == 4) {
+        static_assert(RPW == 1);
+        if (row0 >= num_routed) return;
+        // The last start <= row0 owns this row, including repeated starts
+        // for empty experts. One ballot covers the common 12/24-expert case.
+        int matches = 0;
+        for (int base = 0; base < total_experts_num; base += WARP) {
+            const int i = base + lane;
+            const bool match = i < total_experts_num && expert_token_start[i] <= row0;
+            matches += __popcll(__ballot_sync(0xffffffffffffffffULL, match));
+        }
+        e = matches - 1;
+    } else {
+        for (int i = threadIdx.x; i < total_experts_num; i += blockDim.x)
+            s_start[i] = expert_token_start[i];
+        __syncthreads();
+        if (row0 >= num_routed) return;
 
-    // Find the last expert e with s_start[e] <= row0. Starts are monotonic, so
-    // binary search keeps the per-warp lookup O(log E).
-    int lo = 0, hi = total_experts_num;
-    while (lo + 1 < hi) {
-        int mid = (lo + hi) >> 1;
-        if (s_start[mid] <= row0) lo = mid; else hi = mid;
+        int lo = 0, hi = total_experts_num;
+        while (lo + 1 < hi) {
+            int mid = (lo + hi) >> 1;
+            if (s_start[mid] <= row0) lo = mid; else hi = mid;
+        }
+        e = lo;
+        next_bnd = (e + 1 < total_experts_num) ? s_start[e + 1] : num_routed;
     }
-    int e = lo;
-    // next-expert boundary (row index at which we must reload smooth)
-    int next_bnd = (e + 1 < total_experts_num) ? s_start[e + 1] : num_routed;
 
     // cache this expert's smooth row in registers (reused across RPW rows)
-    float sm[VPT][N];
+    alignas(16) float sm[VPT][N];
     #pragma unroll
     for (int v = 0; v < VPT; ++v) {
         const int idx = (v * WARP + lane) * N;
@@ -154,7 +163,7 @@ __global__ void __launch_bounds__(WARP * WPB, 4) silu_and_mul_quant_tokencentric
 
         // crossed into next expert? advance forward (rows are monotonic, and
         // an expert may own 0 rows so this is a while, not an if).
-        if (row >= next_bnd) {
+        if (N == 8 && row >= next_bnd) {
             do {
                 ++e;
                 next_bnd = (e + 1 < total_experts_num) ? s_start[e + 1] : num_routed;
@@ -203,8 +212,8 @@ __global__ void __launch_bounds__(WARP * WPB, 4) silu_and_mul_quant_tokencentric
         for (int v = 0; v < VPT; ++v) {
             const int idx = (v * WARP + lane) * N;
             if constexpr (IS_FP8) {
-                // Convert/pack N=8 fp8 values, then issue one 8B store.
-                uint32_t packed[N / 4];
+                // Pack four E4M3 values per word.
+                alignas(8) uint32_t packed[N / 4];
                 #pragma unroll
                 for (int j = 0; j < N; j += 4) {
                     v4f32 tmp;
@@ -216,7 +225,10 @@ __global__ void __launch_bounds__(WARP * WPB, 4) silu_and_mul_quant_tokencentric
                     }
                     packed[j / 4] = __builtin_mxc_cvt_pk4_f32tof8(tmp);
                 }
-                *(uint2*)(ptr_out + idx) = *(uint2*)packed;
+                if constexpr (N == 4)
+                    *reinterpret_cast<uint32_t*>(ptr_out + idx) = packed[0];
+                else
+                    *(uint2*)(ptr_out + idx) = *(uint2*)packed;
             } else {
                 int8_t vq[N];
                 #pragma unroll
@@ -228,67 +240,81 @@ __global__ void __launch_bounds__(WARP * WPB, 4) silu_and_mul_quant_tokencentric
     }
 }
 
-// ---- original expert-centric kernel (kept as int8 fallback) ---------------
-
-template<typename T, typename VT, typename VT1, int NUM_VT, int NUM_THREADS>
-__global__ void silu_and_mul_quant(const T* input, const float* smooth_scale, int8_t* output, float* scale,
-    const int32_t* expert_token_start, const int32_t* expert_token_count, int64_t hidden_size)
+// A runtime-width row cannot retain an unbounded number of values per lane.
+// Load one scalar or four contiguous BF16 elements for each of the two passes.
+template<int N, typename T>
+__device__ __forceinline__ void swiglu_values(
+    const T* gate, const T* up, const float* smooth, float (&values)[N])
 {
-    constexpr int N = sizeof(VT) / sizeof(T);
-    int const tid = threadIdx.x;
-    int stride = NUM_THREADS * N;
-    int const expert_id = blockIdx.x;
-    int64_t hidden_size2 = hidden_size << 1;
-    int gridDim_y = gridDim.y;
-    int block_count = expert_token_count[expert_id];
-    int block_start = expert_token_start[expert_id];
-    const float * ptr_smooth_scale = smooth_scale + expert_id * hidden_size;
-    using BlockReduce = cub::BlockReduce<float, NUM_THREADS>;
-    __shared__ typename BlockReduce::TempStorage reduceStorage;
-    __shared__ float block_absmax_val;
+    alignas(8) T g[N], u[N];
+    alignas(16) float sm[N];
+    copy_data<N * sizeof(T)>(gate, g);
+    copy_data<N * sizeof(T)>(up, u);
+    copy_data<N * sizeof(float)>(smooth, sm);
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float x = convert(g[i]);
+        const float sig = x * __builtin_mxc_rcpf(1.0f + __builtin_expf(-x));
+        values[i] = convert(u[i]) * sig * sm[i];
+    }
+}
 
-    for(int bk = blockIdx.y; bk < block_count; bk += gridDim_y) {
-        const T* ptr_input0 = input + (block_start + bk) * hidden_size2;
-        const T* ptr_input1 = ptr_input0 + hidden_size;
-        int8_t * ptr_output = output + (block_start + bk) * hidden_size;
-        float absmax_val = 0.0f;
-        float reg_i[NUM_VT][N];
-        for(int i = tid*N, j = 0; i < hidden_size; i += stride, j++) {
-            VT vsrc0, vsrc1;
-            vsrc0 = *(VT*)(ptr_input0 + i);
-            vsrc1 = *(VT*)(ptr_input1 + i);
-            T* ptr_local0 = (T*)&vsrc0;
-            T* ptr_local1 = (T*)&vsrc1;
-            float reg_smooth_scale[N];
-            copy_data<sizeof(float)*N>((void*)(ptr_smooth_scale + i), (void*)reg_smooth_scale);
-            #pragma unroll N
-            for(int k = 0; k < N; k++) {
-                float val0 = convert(ptr_local0[k]);
-                float val1 = convert(ptr_local1[k]);
-                float sigmoid = val0 * __builtin_mxc_rcpf(1.0f + __builtin_expf(-val0));
-                float gate_up = val1 * sigmoid * reg_smooth_scale[k];
-                reg_i[j][k] = gate_up;
-                absmax_val = max(absmax_val, abs(gate_up));
-            }
-        }
-        __syncthreads();
-        float const block_absmax_val_maybe =
-            BlockReduce(reduceStorage).Reduce(absmax_val, cub::Max{}, NUM_THREADS);
+// N=4 uses complete 256-column warp tiles and packed FP8 stores. N=1 also
+// handles partial tiles and unaligned addresses. Neither uses per-expert smem.
+template<typename T, typename OutT, bool IS_FP8, int WPB, int N = 1>
+__global__ void silu_and_mul_quant_general(
+    const T* __restrict__ input, const float* __restrict__ smooth_scale,
+    OutT* __restrict__ output, float* __restrict__ scale,
+    const int32_t* __restrict__ expert_token_start,
+    int total_experts_num, int64_t hidden_size, int num_routed)
+{
+    constexpr float QMAX = IS_FP8 ? 448.0f : 127.0f;
+    constexpr float INV_QMAX = IS_FP8 ? (1.0f / 448.0f) : 0.0078740157f;
+    const int lane = threadIdx.x & (WARP - 1);
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * WPB + threadIdx.x / WARP;
+    if (row >= num_routed) return;  // warp-uniform; every live lane reduces
 
-        if (tid == 0) {
-            block_absmax_val = block_absmax_val_maybe;
-            scale[(block_start + bk)] = block_absmax_val * 0.0078740157;
+    // Choose the last matching start so zero-token experts are skipped.
+    int expert = 0;
+    if (lane == 0) {
+        int hi = total_experts_num;
+        while (expert + 1 < hi) {
+            const int mid = (expert + hi) >> 1;
+            if (expert_token_start[mid] <= row) expert = mid;
+            else hi = mid;
         }
-        __syncthreads();
-        float const tmp_scale = 127.0f * __builtin_mxc_rcpf(block_absmax_val);
-        for (int i = tid*N, k = 0; i < hidden_size; i += stride, k++) {
-            VT1 vdst;
-            int8_t* ptr_dst = (int8_t*)&vdst;
-            #pragma unroll N
-            for(int j = 0; j < N; ++j) {
-                ptr_dst[j] = float_to_int8_rn(reg_i[k][j] * tmp_scale);
-            }
-            *(VT1*)(ptr_output + i) = vdst;
+    }
+    expert = __shfl_sync(0xffffffffffffffffULL, expert, 0, WARP);
+    const T* gate = input + row * (2 * hidden_size);
+    const T* up = gate + hidden_size;
+    const float* smooth = smooth_scale + static_cast<int64_t>(expert) * hidden_size;
+    OutT* out = output + row * hidden_size;
+
+    static_assert(N == 1 || (N == 4 && IS_FP8));
+    float absmax = 0.0f;
+    for (int64_t col = lane * N; col < hidden_size; col += WARP * N) {
+        float values[N];
+        swiglu_values(gate + col, up + col, smooth + col, values);
+        #pragma unroll
+        for (int i = 0; i < N; ++i)
+            absmax = fmaxf(absmax, fabsf(values[i]));
+    }
+    absmax = warp_absmax(absmax);
+    if (lane == 0) scale[row] = absmax * INV_QMAX;
+    const float multiplier = absmax > 0.0f ? QMAX * __builtin_mxc_rcpf(absmax) : 0.0f;
+    for (int64_t col = lane * N; col < hidden_size; col += WARP * N) {
+        float values[N];
+        swiglu_values(gate + col, up + col, smooth + col, values);
+        if constexpr (N == 4) {
+            v4f32 q;
+            #pragma unroll
+            for (int i = 0; i < N; ++i)
+                q[i] = fminf(fmaxf(values[i] * multiplier, -QMAX), QMAX);
+            *reinterpret_cast<uint32_t*>(out + col) = __builtin_mxc_cvt_pk4_f32tof8(q);
+        } else if constexpr (IS_FP8) {
+            out[col] = static_cast<OutT>(fminf(fmaxf(values[0] * multiplier, -QMAX), QMAX));
+        } else {
+            out[col] = float_to_int8_rn(values[0] * multiplier);
         }
     }
 }
@@ -296,13 +322,20 @@ __global__ void silu_and_mul_quant(const T* input, const float* smooth_scale, in
 // dispatch: OutT/IS_FP8 select the quant dtype for the token-centric fast path.
 template<typename T, typename OutT, bool IS_FP8>
 void launch_silu_mul_quant_no_mask(const T* input,const float* smooth_scale, OutT* output, float* scale, const int32_t* expert_token_start , const int32_t* expert_token_count,  int total_experts_num, int64_t hidden_size, int num_routed, cudaStream_t stream) {
+    TORCH_CHECK(hidden_size > 0 && hidden_size % 2 == 0,
+        "moe_swiglu_dynamic_quantize requires a positive even input hidden_size (gate || up)");
+    if (num_routed == 0) return;
     int64_t inner_hidden_size = hidden_size / 2;
     constexpr int N = sizeof(float4) / sizeof(T);      // 8 for bf16/half
+    const size_t expert_starts_smem_bytes =
+        static_cast<size_t>(total_experts_num) * sizeof(int32_t);
 
-    // Token-centric fast path: H divisible by 64*N, one warp per row.
-    // VPT = H / (64*N). Covers H up to 64*N*VPTMAX.
-    if ((inner_hidden_size % (WARP * N)) == 0) {
-        const int vpt = inner_hidden_size / (WARP * N);
+    // Preserve the original float4 specializations before trying float2.
+    const bool smooth_aligned = reinterpret_cast<uintptr_t>(smooth_scale) % alignof(float4) == 0;
+    if (inner_hidden_size % (WARP * N) == 0 && smooth_aligned &&
+        reinterpret_cast<uintptr_t>(input) % alignof(float4) == 0 &&
+        reinterpret_cast<uintptr_t>(output) % sizeof(uint2) == 0) {
+        const int64_t vpt = inner_hidden_size / (WARP * N);
         // Adaptive rows-per-warp policy selected by the C600U sweep for
         // EP=1/8, H=1536 and both int8/fp8 outputs.  RPW=1 keeps enough blocks
         // for small shapes, RPW=2 improves the transition region, and RPW=4
@@ -317,7 +350,7 @@ void launch_silu_mul_quant_no_mask(const T* input,const float* smooth_scale, Out
             const int rows_per_block = 4 * (R); \
             dim3 grid((num_routed + rows_per_block - 1) / rows_per_block); \
             silu_and_mul_quant_tokencentric<T, float4, V, 4, R, OutT, IS_FP8> \
-                <<<grid, block, 0, stream>>>(input, smooth_scale, output, scale, \
+                <<<grid, block, expert_starts_smem_bytes, stream>>>(input, smooth_scale, output, scale, \
                     expert_token_start, total_experts_num, inner_hidden_size, num_routed); \
         } while(0)
         #define LAUNCH_TC(V) do { switch (RPW) { \
@@ -339,49 +372,49 @@ void launch_silu_mul_quant_no_mask(const T* input,const float* smooth_scale, Out
         if (launched) return;
     }
 
-    // Fallback: original expert-centric kernel (int8 only).
-    if constexpr (IS_FP8) {
-        TORCH_CHECK(false, "moe_swiglu fp8 path requires hidden_size % (64*N) == 0 (e.g. 1536)");
-    } else {
-        int8_t* output_i8 = reinterpret_cast<int8_t*>(output);
-        int dev = 0;
-        cudaGetDevice(&dev);
-        int sm_count = 0;
-        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
-        constexpr int blocksize = 512;
-        dim3 grid(total_experts_num, (sm_count + total_experts_num - 1) / total_experts_num, 1);
-        if(N == 8&&(inner_hidden_size & (N - 1)) == 0) {
-            int base = blocksize * N;
-            if(inner_hidden_size <= base) {
-                silu_and_mul_quant<T, float4, float2, 1, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else if(inner_hidden_size <= base*2) {
-                silu_and_mul_quant<T, float4, float2, 2, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else if(inner_hidden_size <= base * 3) {
-                silu_and_mul_quant<T, float4, float2, 3, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else if(inner_hidden_size <= base * 4) {
-                silu_and_mul_quant<T, float4, float2, 4, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else {
-                TORCH_CHECK(false, "silu_and_mul_quant not support this hidden_size\n");
+    constexpr int WPB = 4;
+    dim3 block(WARP * WPB);
+    dim3 grid((static_cast<int64_t>(num_routed) + WPB - 1) / WPB);
+    if constexpr (IS_FP8 && std::is_same_v<T, bfloat16>) {
+        constexpr int elems = sizeof(float2) / sizeof(T);
+        constexpr int tile = WARP * elems;  // 256 BF16 columns
+        if (inner_hidden_size % tile == 0 && smooth_aligned &&
+            reinterpret_cast<uintptr_t>(input) % alignof(float2) == 0 &&
+            reinterpret_cast<uintptr_t>(output) % alignof(uint32_t) == 0) {
+            // Up to 64 values/lane, the same bound as float4 VPT=8. Even
+            // tile counts <=16 except 14 already have a float4 specialization.
+            // Bound the linear search to four ballots per warp.
+            if (total_experts_num <= 4 * WARP) {
+                #define LAUNCH_FLOAT2(V) case V: \
+                    silu_and_mul_quant_tokencentric<T, float2, V, WPB, 1, OutT, true> \
+                        <<<grid, block, 0, stream>>>(input, smooth_scale, \
+                            output, scale, expert_token_start, total_experts_num, \
+                            inner_hidden_size, num_routed); \
+                    return
+                switch (inner_hidden_size / tile) {
+                    LAUNCH_FLOAT2(1);
+                    LAUNCH_FLOAT2(3);
+                    LAUNCH_FLOAT2(5);
+                    LAUNCH_FLOAT2(7);
+                    LAUNCH_FLOAT2(9);
+                    LAUNCH_FLOAT2(11);
+                    LAUNCH_FLOAT2(13);
+                    LAUNCH_FLOAT2(14);
+                    LAUNCH_FLOAT2(15);
+                }
+                #undef LAUNCH_FLOAT2
             }
-        } else if(N == 4 && (inner_hidden_size & (N - 1)) == 0) {
-            int base = blocksize * N;
-            if(inner_hidden_size <= base) {
-                silu_and_mul_quant<T, float4, float, 1, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else if(inner_hidden_size <= base*2) {
-                silu_and_mul_quant<T, float4, float, 2, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else if(inner_hidden_size <= base * 3) {
-                silu_and_mul_quant<T, float4, float, 3, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else if(inner_hidden_size <= base * 4) {
-                silu_and_mul_quant<T, float4, float, 4, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else if(inner_hidden_size <= base * 8) {
-                silu_and_mul_quant<T, float4, float, 8, blocksize><<<grid, blocksize,0,stream>>>(input, smooth_scale, output_i8, scale, expert_token_start, expert_token_count, inner_hidden_size);
-            } else {
-                TORCH_CHECK(false, "silu_and_mul_quant not support this hidden_size\n");
-            }
-        } else {
-            TORCH_CHECK(false, "silu_and_mul_quant does not support an unaligned hidden_size\n");
+            // Larger widths, expert tables or buffers aligned only to float2.
+            silu_and_mul_quant_general<T, OutT, true, WPB, elems>
+                <<<grid, block, 0, stream>>>(input, smooth_scale, output, scale,
+                    expert_token_start, total_experts_num, inner_hidden_size, num_routed);
+            return;
         }
     }
+
+    silu_and_mul_quant_general<T, OutT, IS_FP8, WPB>
+        <<<grid, block, 0, stream>>>(input, smooth_scale, output, scale,
+            expert_token_start, total_experts_num, inner_hidden_size, num_routed);
 }
 
 void moe_swiglu_dynamic_quantize(at::Tensor scatter_tokens, at::Tensor smooth_scale, at::Tensor experts_tokens_start, at::Tensor experts_tokens_count,
@@ -395,8 +428,8 @@ void moe_swiglu_dynamic_quantize(at::Tensor scatter_tokens, at::Tensor smooth_sc
     CHECK_DEVICE(experts_tokens_count);
     CHECK_DEVICE(y);
     CHECK_DEVICE(per_tokens_scale);
-    TORCH_CHECK(total_experts_num <= MAX_LOCAL_EXPERTS,
-        "moe_swiglu_dynamic_quantize supports at most 128 local experts");
+    TORCH_CHECK(total_experts_num > 0,
+        "moe_swiglu_dynamic_quantize requires at least one local expert");
 
     int64_t const hidden_size = scatter_tokens.size(-1);
     int const num_routed = scatter_tokens.size(0);

@@ -1,0 +1,14 @@
+{
+    "device_id": 0,
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "num_tokens": [1, 128, 1024, 4096, 8192],
+    "n_heads": 16,
+    "head_dim": 512,
+    "rope_dim": 64,
+    "eps": 1e-6,
+    "max_pos": 4096,
+    "num_blocks": 128,
+    "block_size": 16,
+    "dtype": ["bfloat16"],
+    "samples": 100
+}

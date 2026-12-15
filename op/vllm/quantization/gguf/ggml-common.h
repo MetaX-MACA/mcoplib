@@ -1,3 +1,4 @@
+#include <torch/headeronly/util/BFloat16.h>
 // copied from https://github.com/ggerganov/llama.cpp/blob/b2899/ggml-common.h
 #define QK_K 256
 #define K_QUANTS_PER_ITERATION 2
@@ -1082,7 +1083,7 @@ static __device__ __forceinline__ dst_t convert_from_half(half val) {
 }
 
 template<>
-__device__ __forceinline__ c10::BFloat16 convert_from_half<c10::BFloat16>(half val) {
+__device__ __forceinline__ torch::headeronly::BFloat16 convert_from_half<torch::headeronly::BFloat16>(half val) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __float2bfloat16(__half2float(val));
 #else

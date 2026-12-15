@@ -1,3 +1,4 @@
+import pytest
 import torch
 import torch.nn.functional as F
 import math
@@ -214,3 +215,33 @@ def run_grouped_topk_test():
 
 if __name__ == "__main__":
     run_grouped_topk_test()
+
+
+# ============================================================
+# vLLM 0.34: is_padding support. Padding rows must produce
+# all-zero weights and -1 indices; non-padding rows are unchanged.
+# ============================================================
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_grouped_topk_is_padding():
+    torch.manual_seed(7)
+    device = "cuda"
+    num_tokens, num_experts = 8, 64
+    n_group, topk_group, topk = 8, 2, 4
+    scores = torch.randn(num_tokens, num_experts, dtype=torch.bfloat16,
+                         device=device)
+    bias = torch.randn(num_experts, dtype=torch.float32, device=device)
+    is_padding = torch.zeros(num_tokens, dtype=torch.bool, device=device)
+    is_padding[[1, 5]] = True
+
+    w0, i0 = torch.ops._moe_C.grouped_topk(
+        scores, n_group, topk_group, topk, False, 1.0, bias, 1, None)
+    w1, i1 = torch.ops._moe_C.grouped_topk(
+        scores, n_group, topk_group, topk, False, 1.0, bias, 1, is_padding)
+
+    keep = ~is_padding
+    assert torch.equal(w0[keep], w1[keep])
+    assert torch.equal(i0[keep], i1[keep])
+    assert torch.equal(w1[is_padding],
+                       torch.zeros_like(w1[is_padding]))
+    assert torch.equal(i1[is_padding],
+                       torch.full_like(i1[is_padding], -1))

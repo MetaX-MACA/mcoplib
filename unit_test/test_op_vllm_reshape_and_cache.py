@@ -12,11 +12,16 @@ Test matrix follows the store_kv_cache JSON config exactly:
 Op semantics (torch.ops._C_cache_ops.reshape_and_cache):
   key/value : [num_tokens, num_heads, head_size]   (bf16, STRIDED slices of QKV)
   key_cache : [num_blocks, num_heads, head_size/x, block_size, x]
-  value_cache: [num_blocks, num_heads, head_size, block_size]
+  value_cache: two layouts, selected by the `interleaved_v` argument
+     standard    [num_blocks, num_heads, head_size, block_size]
+     interleaved [num_blocks, num_heads, block_size/x, head_size, x]
   For each token t with slot s = slot_mapping[t] (>=0):
      block = s // block_size ; off = s % block_size
-     key_cache[block, h, hb, off, xx]  = Q(key[t, h, hb*x + xx])
-     value_cache[block, h, d, off]     = Q(value[t, h, d])
+     key_cache[block, h, hb, off, xx] = Q(key[t, h, hb*x + xx])
+     standard   : value_cache[block, h, d, off]     = Q(value[t, h, d])
+     interleaved: value_cache[block, h, off//x, d, off%x] = Q(value[t, h, d])
+  The interleaved layout is what the fused AITER writer/reader use; it keeps
+  x consecutive block offsets at a fixed d contiguous.
 
   Q(.) depends on kv_cache_dtype:
     "auto" : identity copy, cache stored as bf16 (no quantization).
@@ -40,6 +45,9 @@ Run:
   export CUDA_VISIBLE_DEVICES=<idle gpu>
   /opt/conda/bin/python unit_test/test_op_vllm_reshape_and_cache.py
   /opt/conda/bin/python unit_test/test_op_vllm_reshape_and_cache.py --quick
+  # both value-cache layouts by default; restrict with:
+  /opt/conda/bin/python unit_test/test_op_vllm_reshape_and_cache.py \
+      --interleaved-v off     # or: on | both (default)
 """
 
 import argparse
@@ -118,7 +126,8 @@ def quantize(x, scale, cache_dtype, qmax):
 
 
 def ref_reshape_and_cache(key, value, key_cache, value_cache, slot_mapping,
-                          block_size, x, k_scale, v_scale, cache_dtype, qmax):
+                          block_size, x, k_scale, v_scale, cache_dtype, qmax,
+                          interleaved_v=False):
     """Vectorized torch reference; quantizes exactly like the kernel."""
     T, H, D = key.shape
     hbc = D // x
@@ -128,8 +137,11 @@ def ref_reshape_and_cache(key, value, key_cache, value_cache, slot_mapping,
     offs = (slots % block_size).long()
     key_r = key[valid].reshape(-1, H, hbc, x)
     key_cache[blocks, :, :, offs, :] = quantize(key_r, k_scale, cache_dtype, qmax)
-    value_cache[blocks, :, :, offs] = quantize(value[valid], v_scale,
-                                               cache_dtype, qmax)
+    v = quantize(value[valid], v_scale, cache_dtype, qmax)
+    if interleaved_v:
+        value_cache[blocks, :, offs // x, :, offs % x] = v
+    else:
+        value_cache[blocks, :, :, offs] = v
 
 
 def build_slot_mapping(mode, batch, q_len, cache_len, block_size, num_blocks):
@@ -151,7 +163,7 @@ def build_slot_mapping(mode, batch, q_len, cache_len, block_size, num_blocks):
     return torch.tensor(slots, dtype=torch.int64, device=DEVICE)
 
 
-def run_test(mode, batch, q_len, cache_len, cache_dtype_str):
+def run_test(mode, batch, q_len, cache_len, cache_dtype_str, interleaved_v=False):
     op_str, cache_torch_dtype, qmax, threshold = CACHE_CONFIGS[cache_dtype_str]
     x = int(X)
     hbc = HEAD_DIM // x
@@ -159,6 +171,12 @@ def run_test(mode, batch, q_len, cache_len, cache_dtype_str):
 
     blocks_per_seq = (cache_len + q_len + BLOCK_SIZE - 1) // BLOCK_SIZE
     num_blocks = max(batch * blocks_per_seq + 2, 4)
+    # Standard V layout: [num_blocks, heads, head_size, block_size].
+    # Interleaved V layout: [num_blocks, heads, block_size/x, head_size, x].
+    if interleaved_v:
+        vc_shape = (num_blocks, KV_HEAD, BLOCK_SIZE // x, HEAD_DIM, x)
+    else:
+        vc_shape = (num_blocks, KV_HEAD, HEAD_DIM, BLOCK_SIZE)
 
     # Real packed QKV; key/value are STRIDED views, exactly as vLLM feeds it.
     total_heads = Q_HEAD + 2 * KV_HEAD
@@ -179,13 +197,12 @@ def run_test(mode, batch, q_len, cache_len, cache_dtype_str):
     if cache_torch_dtype == DTYPE:
         base_kc = torch.randn(num_blocks, KV_HEAD, hbc, BLOCK_SIZE, x,
                               dtype=DTYPE, device=DEVICE)
-        base_vc = torch.randn(num_blocks, KV_HEAD, HEAD_DIM, BLOCK_SIZE,
-                              dtype=DTYPE, device=DEVICE)
+        base_vc = torch.randn(vc_shape, dtype=DTYPE, device=DEVICE)
     else:
         base_kc = torch.randn(num_blocks, KV_HEAD, hbc, BLOCK_SIZE, x,
                               dtype=torch.float32, device=DEVICE).to(cache_torch_dtype)
-        base_vc = torch.randn(num_blocks, KV_HEAD, HEAD_DIM, BLOCK_SIZE,
-                              dtype=torch.float32, device=DEVICE).to(cache_torch_dtype)
+        base_vc = torch.randn(vc_shape, dtype=torch.float32,
+                              device=DEVICE).to(cache_torch_dtype)
 
     slot_mapping = build_slot_mapping(mode, batch, q_len, cache_len,
                                       BLOCK_SIZE, num_blocks)
@@ -196,13 +213,15 @@ def run_test(mode, batch, q_len, cache_len, cache_dtype_str):
     kc_ref = base_kc.clone()
     vc_ref = base_vc.clone()
     ref_reshape_and_cache(key, value, kc_ref, vc_ref, slot_mapping, BLOCK_SIZE,
-                          x, k_scale_v, v_scale_v, cache_torch_dtype, qmax)
+                          x, k_scale_v, v_scale_v, cache_torch_dtype, qmax,
+                          interleaved_v)
 
     # kernel
     kc = base_kc.clone()
     vc = base_vc.clone()
     torch.ops._C_cache_ops.reshape_and_cache(
-        key, value, kc, vc, slot_mapping, op_str, k_scale, v_scale)
+        key, value, kc, vc, slot_mapping, op_str, k_scale, v_scale,
+        interleaved_v)
     torch.cuda.synchronize()
 
     k_sim = cos_sim(kc_ref, kc)
@@ -216,7 +235,8 @@ def run_test(mode, batch, q_len, cache_len, cache_dtype_str):
 
     for _ in range(20):
         torch.ops._C_cache_ops.reshape_and_cache(
-            key, value, kc, vc, slot_mapping, op_str, k_scale, v_scale)
+            key, value, kc, vc, slot_mapping, op_str, k_scale, v_scale,
+            interleaved_v)
     torch.cuda.synchronize()
 
     N = 100
@@ -225,7 +245,8 @@ def run_test(mode, batch, q_len, cache_len, cache_dtype_str):
     st.record()
     for _ in range(N):
         torch.ops._C_cache_ops.reshape_and_cache(
-            key, value, kc, vc, slot_mapping, op_str, k_scale, v_scale)
+            key, value, kc, vc, slot_mapping, op_str, k_scale, v_scale,
+            interleaved_v)
     en.record()
     torch.cuda.synchronize()
     ms = st.elapsed_time(en) / N
@@ -233,7 +254,8 @@ def run_test(mode, batch, q_len, cache_len, cache_dtype_str):
 
     tag = "OK " if ok else "BAD"
     ws_mb = moved / (1024 * 1024)
-    print(f"[{cache_dtype_str:8s}][{mode:7s}] bs={batch:<2d} qlen={q_len:<7d} "
+    print(f"[{cache_dtype_str:8s}][{mode:7s}] iv={int(interleaved_v)} "
+          f"bs={batch:<2d} qlen={q_len:<7d} "
           f"clen={cache_len:<5d} T={num_tokens:<7d} ws={ws_mb:7.1f}MB "
           f"k_cos={k_sim:.6f} v_cos={v_sim:.6f} {tag} "
           f"{ms:8.4f} ms  {gbps:8.1f} GB/s")
@@ -266,6 +288,9 @@ def main():
                          "expose the asymptotic bandwidth ceiling")
     ap.add_argument("--cache-dtype", nargs="+",
                     choices=list(CACHE_CONFIGS.keys()), default=None)
+    ap.add_argument("--interleaved-v", choices=["off", "on", "both"],
+                    default="both",
+                    help="value-cache layout: standard, interleaved, or both")
     args = ap.parse_args()
 
     dev = os.environ.get("CUDA_VISIBLE_DEVICES", "unset")
@@ -273,30 +298,36 @@ def main():
     print(f"dtype={DTYPE} q_head={Q_HEAD} kv_head={KV_HEAD} head_dim={HEAD_DIM} "
           f"block_size={BLOCK_SIZE} x={int(X)}")
 
+    iv_modes = {"off": [False], "on": [True], "both": [False, True]}[
+        args.interleaved_v]
     dtypes = args.cache_dtype or list(CACHE_CONFIGS.keys())
     overall_pass = True
     for cache_dtype_str in dtypes:
         _, _, _, threshold = CACHE_CONFIGS[cache_dtype_str]
-        print("=" * 108)
-        print(f"cache_dtype = {cache_dtype_str}  (cos_sim threshold >= {threshold})")
-        print("-" * 108)
-        all_pass = True
-        peak = 0.0
-        peak_desc = ""
-        for mode, batch, q_len, clen in iter_cases(args.quick, args.large_ws):
-            ok, gbps, T = run_test(mode, batch, q_len, clen, cache_dtype_str)
-            all_pass = all_pass and ok
-            # Peak measured on the largest-traffic prefill shapes.
-            if mode == "prefill" and T >= 4096 and gbps > peak:
-                peak = gbps
-                peak_desc = f"{mode} T={T}"
-        overall_pass = overall_pass and all_pass
-        reached = "reached" if peak >= TARGET_GBPS else "NOT reached"
-        print("-" * 108)
-        print(f"  [{cache_dtype_str}] Accuracy: "
-              f"{'ALL PASS' if all_pass else 'SOME FAILED'}   "
-              f"Peak: {peak:.1f} GB/s [{peak_desc}] "
-              f"(target {int(TARGET_GBPS)} -> {reached})")
+        for interleaved_v in iv_modes:
+            print("=" * 108)
+            print(f"cache_dtype = {cache_dtype_str}  "
+                  f"interleaved_v = {interleaved_v}  "
+                  f"(cos_sim threshold >= {threshold})")
+            print("-" * 108)
+            all_pass = True
+            peak = 0.0
+            peak_desc = ""
+            for mode, batch, q_len, clen in iter_cases(args.quick, args.large_ws):
+                ok, gbps, T = run_test(mode, batch, q_len, clen,
+                                       cache_dtype_str, interleaved_v)
+                all_pass = all_pass and ok
+                # Peak measured on the largest-traffic prefill shapes.
+                if mode == "prefill" and T >= 4096 and gbps > peak:
+                    peak = gbps
+                    peak_desc = f"{mode} T={T}"
+            overall_pass = overall_pass and all_pass
+            reached = "reached" if peak >= TARGET_GBPS else "NOT reached"
+            print("-" * 108)
+            print(f"  [{cache_dtype_str}] iv={int(interleaved_v)} Accuracy: "
+                  f"{'ALL PASS' if all_pass else 'SOME FAILED'}   "
+                  f"Peak: {peak:.1f} GB/s [{peak_desc}] "
+                  f"(target {int(TARGET_GBPS)} -> {reached})")
 
     print("=" * 108)
     print(f"OVERALL: {'ALL PASS' if overall_pass else 'SOME FAILED'}  "

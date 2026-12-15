@@ -1,13 +1,17 @@
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include "torch_utils.h"
 #include <cmath>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/cuda.h>
-
 #include "cuda_compat.h"
 #include "dispatch_utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 //#include "type_convert.cuh"
 
 namespace vllm {
@@ -86,45 +90,47 @@ __global__ void fused_unpack_generic_kernel(
 // Host (called from torch)
 // ---------------------------------------------------------------------------
 void fused_unpack(
-    const torch::Tensor& packed,
+    const torch::stable::Tensor& packed,
     int64_t topk,
     int64_t n,
-    torch::Tensor& topk_weights,
-    torch::Tensor& topk_ids,
-    torch::Tensor& scale)
+    torch::stable::Tensor& topk_weights,
+    torch::stable::Tensor& topk_ids,
+    torch::stable::Tensor& scale)
 {
+  DEBUG_TRACE_PARAMS(packed, topk, n, topk_weights, topk_ids, scale);
+  DEBUG_DUMP_PARAMS(packed, topk, n, topk_weights, topk_ids, scale);
     // Params check
-    TORCH_CHECK(packed.is_cuda(), "packed must be on CUDA");
-    TORCH_CHECK(packed.dtype() == torch::kFloat32, "packed must be float32");
+    STD_TORCH_CHECK(packed.is_cuda(), "packed must be on CUDA");
+    STD_TORCH_CHECK(packed.scalar_type() == torch::headeronly::ScalarType::Float, "packed must be float32");
 
-    auto packed_contiguous = packed.contiguous();
+    auto packed_contiguous = torch::stable::contiguous(packed);
     int M = static_cast<int>(packed_contiguous.size(0));
     int packed_stride = static_cast<int>(packed_contiguous.size(1));
 
     // Reallocate if output tensor size mismatches
     if (topk_weights.numel() != M * topk) {
-        topk_weights = torch::empty({M, topk}, packed.options());
-        topk_ids = torch::empty({M, topk}, packed.options().dtype(torch::kInt32));
-        scale = torch::empty({M, n}, packed.options());
+        topk_weights = torch::stable::new_empty(packed, {M, topk});
+        topk_ids = torch::stable::new_empty(packed, {M, topk}, torch::headeronly::ScalarType::Int);
+        scale = torch::stable::new_empty(packed, {M, n});
     }
     
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    cudaStream_t stream = ::get_current_cuda_stream();
     const int threads = 256;
     const int blocks = (M + threads - 1) / threads;
 
         if (topk == 8) {
         vllm::fused_unpack_topk8_kernel<<<blocks, threads, 0, stream>>>(
-            packed_contiguous.data_ptr<float>(),
-            topk_weights.data_ptr<float>(),
-            topk_ids.data_ptr<int>(),
-            scale.data_ptr<float>(),
+            packed_contiguous.mutable_data_ptr<float>(),
+            topk_weights.mutable_data_ptr<float>(),
+            topk_ids.mutable_data_ptr<int>(),
+            scale.mutable_data_ptr<float>(),
             M, static_cast<int>(n), packed_stride);
     } else {
         vllm::fused_unpack_generic_kernel<<<blocks, threads, 0, stream>>>(
-            packed_contiguous.data_ptr<float>(),
-            topk_weights.data_ptr<float>(),
-            topk_ids.data_ptr<int>(),
-            scale.data_ptr<float>(),
+            packed_contiguous.mutable_data_ptr<float>(),
+            topk_weights.mutable_data_ptr<float>(),
+            topk_ids.mutable_data_ptr<int>(),
+            scale.mutable_data_ptr<float>(),
             M, static_cast<int>(topk), static_cast<int>(n), packed_stride);
     }
 }

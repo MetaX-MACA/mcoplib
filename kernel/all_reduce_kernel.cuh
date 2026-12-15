@@ -131,7 +131,7 @@ __inline__ __device__ T BlockReduceMax(T val) {
     smem[wid] = val;
   }
   __syncthreads();
-  val = (tid < B::Warps()) ? smem[lid] : float_to_target<T>(-9999.f);
+  val = (tid < B::Warps()) ? smem[lid] : float_to_target<T>(-INFINITY);
   if (wid == 0) {
     val = WarpReduceMax(val);
   }
@@ -149,7 +149,7 @@ __inline__ __device__ T BlockAllReduceMax(T val, T* shared) {
     shared[wid] = val;
   }
   __syncthreads();
-  val = (tid < B::Warps()) ? shared[lid] : T(-99999);
+  val = (tid < B::Warps()) ? shared[lid] : float_to_target<T>(-INFINITY);
   if (wid == 0) {
   val = WarpReduceMax(val); 
     if (lid == 0) {

@@ -72,6 +72,14 @@ if (USE_MACA)
     VLLM_ENABLE_KIMI_K3_ATTN_RES
     VLLM_ENABLE_FUSED_KDA_DECODE
     VLLM_ENABLE_FUSED_GDN_DECODE
+    VLLM_ENABLE_BEAM_KERNELS
+    ENABLE_FP8
+    # The LUT-B MoE GEMM and fused MQA top-k ops provide MACA (SM80) fallback
+    # implementations. Under USE_MACA the LUT-B tcgen05/deep_gemm path is
+    # compiled out, and fused MQA top-k is fallback-only (its SM90/SM100
+    # kernels were removed); these macros enable both ops and their bindings.
+    VLLM_ENABLE_LUT_B_MOE
+    VLLM_ENABLE_FUSED_MQA_TOPK
   )
   message(STATUS "MACA version: ${MACA_VERSION_MAJOR}.${MACA_VERSION_MINOR}.${MACA_VERSION_PATCH}.${MACA_VERSION_BUILD}")
 
@@ -220,6 +228,7 @@ if (BUILD_VLLM_SUBMODULE)
     "${VLLM_SRC_DIR}/layernorm_kernels.cu"
     "${VLLM_SRC_DIR}/layernorm_quant_kernels.cu"
     "${VLLM_SRC_DIR}/fused_qknorm_rope_kernel.cu"
+    "${VLLM_SRC_DIR}/step5_qknorm_rope_fp8_cache_kernel.cu"
     "${VLLM_SRC_DIR}/minimax_reduce_rms_kernel.cu"
     "${VLLM_SRC_DIR}/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu"
     "${VLLM_SRC_DIR}/fused_deepseek_v4_qnorm_rope_kv_insert_kernel_bf16.cu"
@@ -229,15 +238,24 @@ if (BUILD_VLLM_SUBMODULE)
     "${VLLM_SRC_DIR}/topk.cu"
     "${VLLM_SRC_DIR}/candidate_blocks.cu"
     "${VLLM_SRC_DIR}/region_topk_ids.cu"
+    "${VLLM_SRC_DIR}/prepare_topk_scores.cu"
     "${VLLM_SRC_DIR}/dsv3_fused_a_gemm.cu"
-    "${VLLM_SRC_DIR}/cuda_view.cu"
+    # cuda_view.cu requires the stable from_blob deleter API (Torch 2.11+).
+    # Excluded from this Torch 2.10 stable-ABI target.
     "${VLLM_SRC_DIR}/quantization/gptq/q_gemm.cu"
+    "${VLLM_SRC_DIR}/quantization/gptq/hgemm_gptq_format_awq_legacy.cu"
+    "${VLLM_SRC_DIR}/quantization/gptq/hgemm_gptq_format_exllama_v2.cu"
+    "${VLLM_SRC_DIR}/quantization/gptq/hgemm_gptq_format_exllama_v1.cu"
+    "${VLLM_SRC_DIR}/quantization/gptq/hgemm_gptq_format_plain_v2.cu"
+    "${VLLM_SRC_DIR}/quantization/gptq/hgemm_gptq_format_plain_v1.cu"
+    "${VLLM_SRC_DIR}/attention/dcp_stable_topk.cu"
     "${VLLM_SRC_DIR}/quantization/compressed_tensors/int8_quant_kernels.cu"
     "${VLLM_SRC_DIR}/quantization/w8a8/fp8/common.cu"
     "${VLLM_SRC_DIR}/quantization/w8a8/fp8/per_token_group_quant.cu"
     "${VLLM_SRC_DIR}/quantization/w8a8/int8/per_token_group_quant.cu"
     "${VLLM_SRC_DIR}/quantization/fused_kernels/fused_layernorm_dynamic_per_token_quant.cu"
     "${VLLM_SRC_DIR}/quantization/fused_kernels/fused_silu_mul_block_quant.cu"
+    "${VLLM_SRC_DIR}/quantization/fused_kernels/masked_m_swiglustep_mul_per_block_quant.cu"
     "${VLLM_SRC_DIR}/custom_all_gather_reduce_scatter.cu"
     "${VLLM_SRC_DIR}/custom_all_gather_reduce_scatter_ops.cpp"
     "${VLLM_SRC_DIR}/custom_all_reduce.cu"
@@ -256,7 +274,20 @@ if (BUILD_VLLM_SUBMODULE)
     "${VLLM_SRC_DIR}/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
     "${VLLM_SRC_DIR}/attention/dcp_utils/dcp_direct_kv_gather.cu"
     "${VLLM_SRC_DIR}/attention/dcp_utils/dcp_direct_q_gather.cu"
+    "${VLLM_SRC_DIR}/vocab_parallel_embedding_kernels.cu"
+    "${VLLM_SRC_DIR}/hisparse_kernels.cu"
+    "${VLLM_SRC_DIR}/nvfp4_ds_mla_cache_kernels.cu"
+    "${VLLM_SRC_DIR}/beam/allreduce_norm.cu"
+    "${VLLM_SRC_DIR}/quantization/hadamard_transform_cuda.cu"
+    "${VLLM_SRC_DIR}/cuda_view.cu"
+    "${VLLM_SRC_DIR}/fused_mqa_topk/fused_mqa_topk.cu"
     "${VLLM_SRC_DIR}/torch_bindings.cpp")
+
+  # Match the optimization level used by the validated reference kernel.
+  set_source_files_properties(
+    "${VLLM_SRC_DIR}/prepare_topk_scores.cu"
+    "${VLLM_SRC_DIR}/step5_qknorm_rope_fp8_cache_kernel.cu"
+    PROPERTIES COMPILE_OPTIONS "-O3")
     
 
 
@@ -274,8 +305,15 @@ if (BUILD_VLLM_SUBMODULE)
     COMPILE_FLAGS ${MCOPLIB_GPU_FLAGS}
     ARCHITECTURES ${VLLM_GPU_ARCHES}
     INCLUDE_DIRECTORIES ${VLLM_SRC_DIR}
-    USE_SABI 3
+    USE_SABI 3.10
     WITH_SOABI)
+
+  target_compile_definitions(_C PRIVATE
+    TORCH_TARGET_VERSION=0x020A000000000000ULL
+    MCOPLIB_STABLE_ABI=1)
+  if(MCOPLIB_GPU_LANG STREQUAL "CUDA")
+    target_compile_definitions(_C PRIVATE USE_CUDA)
+  endif()
 
   #添加编译参数
   target_compile_options(_C PRIVATE 
@@ -302,7 +340,12 @@ if (BUILD_VLLM_SUBMODULE)
     "${VLLM_SRC_DIR}/moe/dsv3_router_gemm_bf16_out.cu"
     "${VLLM_SRC_DIR}/moe/dsv3_router_gemm_entry.cu"
     "${VLLM_SRC_DIR}/moe/dsv3_router_gemm_float_out.cu"
-    "${VLLM_SRC_DIR}/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu")
+    "${VLLM_SRC_DIR}/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
+    "${VLLM_SRC_DIR}/moe/fused_globalize_align_block_size.cu"
+    "${VLLM_SRC_DIR}/moe/muse_spark_routing.cu"
+    "${VLLM_SRC_DIR}/moe/lut_b_moe_gemm.cu"
+    )
+
 
   if (USE_MACA AND ENABLE_BLAS_API)
     #list(APPEND VLLM_MOE_EXT_SRC "${VLLM_SRC_DIR}/moe/moe_ops.cpp")
@@ -361,8 +404,14 @@ if (BUILD_VLLM_SUBMODULE)
     ARCHITECTURES ${VLLM_GPU_ARCHES}
     INCLUDE_DIRECTORIES ${VLLM_SRC_DIR}
     ${BLAS_API_ARGS}
-    USE_SABI 3
+    USE_SABI 3.10
     WITH_SOABI)
+  target_compile_definitions(_moe_C PRIVATE
+    TORCH_TARGET_VERSION=0x020A000000000000ULL
+    MCOPLIB_STABLE_ABI=1)
+  if(MCOPLIB_GPU_LANG STREQUAL "CUDA")
+    target_compile_definitions(_moe_C PRIVATE USE_CUDA)
+  endif()
   target_compile_options(_moe_C PRIVATE 
   $<$<COMPILE_LANGUAGE:CUDA>:
   --Wno-maca-min-blocks-per-multiprocessor
@@ -424,6 +473,7 @@ if (BUILD_DEFAULT_OP_SUBMODULE)
   set(MCOPLIB_SRCS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/op)
   set(MCOPLIB_EXT_SRC
       "${MCOPLIB_SRCS_DIR}/pybind.cpp"
+      "${MCOPLIB_SRCS_DIR}/assign_extend_cache_locs.cu"
       "${MCOPLIB_SRCS_DIR}/fused_bias_dropout.cu"
       "${MCOPLIB_SRCS_DIR}/fused_rope.cu"
       "${MCOPLIB_SRCS_DIR}/fused_bias_swiglu.cu"
@@ -435,6 +485,10 @@ if (BUILD_DEFAULT_OP_SUBMODULE)
       "${MCOPLIB_SRCS_DIR}/fused_softplus_sqrt.cu"
       "${MCOPLIB_SRCS_DIR}/moe_swiglu_dq.cu"
       "${MCOPLIB_SRCS_DIR}/moe_softmax_topk.cu"
+      "${MCOPLIB_SRCS_DIR}/moe_init_routing_v4.cu"
+      "${MCOPLIB_SRCS_DIR}/moe_init_routing_v4_mx4.cu"
+      "${MCOPLIB_SRCS_DIR}/chunk_gated_delta_rule_fwd_h_native.cu"
+      "${MCOPLIB_SRCS_DIR}/fused_sigmoid_gating_delta_rule_update_native.cu"
       "${MCOPLIB_SRCS_DIR}/all_reduce.cu"
       "${MCOPLIB_SRCS_DIR}/rotary_embedding.cu"
       "${MCOPLIB_SRCS_DIR}/moe_gather.cu"
@@ -458,9 +512,15 @@ if (BUILD_DEFAULT_OP_SUBMODULE)
       "${MCOPLIB_SRCS_DIR}/fused_split_qkv_gemma_rmsnorm_rope_no_pack.cu"
       "${MCOPLIB_SRCS_DIR}/moe_step4_weighted_topk_gather.cu"
       "${MCOPLIB_SRCS_DIR}/fused_masked_situ_quant_int8_pack.cu"
-      "${MCOPLIB_SRCS_DIR}/per_token_quant_int8.cu")
+      "${MCOPLIB_SRCS_DIR}/per_token_quant_int8.cu"
+      "${MCOPLIB_SRCS_DIR}/router_bias_topk.cu"
+      "${MCOPLIB_SRCS_DIR}/silu_mul_clamp_dsv4.cu"
+      "${MCOPLIB_SRCS_DIR}/fused_silu_mul_clamp_quant_int8.cu"
+      "${MCOPLIB_SRCS_DIR}/moe_finalize_routing.cu")
+      
   list(APPEND MCOPLIB_EXT_SRC
-      "${MCOPLIB_SRCS_DIR}/mhc_pre_big_fuse.cu")
+      "${MCOPLIB_SRCS_DIR}/mhc_pre_big_fuse.cu"
+      "${MCOPLIB_SRCS_DIR}/mhc_post_cuda.cu")
 
   if (GLOBAL_ENABLE_BUILD_GPTQ_MARLIN)
       list(APPEND MCOPLIB_EXT_SRC
@@ -502,11 +562,14 @@ if (BUILD_SGLANG_SUBMODULE)
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/allreduce/custom_all_reduce.cu"
       #"${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/cascade.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/merge_attn_states.cu"
+      "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/chunk_kda_fwd_intra_token_parallel.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/vertical_slash_index.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/fused_mla.cu"
+      "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/sparse_mla_q8kv8_prefill.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/sparse_attention.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/activation.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/fused_add_rms_norm_kernel.cu"
+      "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/fused_hc_head.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/rope.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/pos_enc.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/topk.cu"
@@ -514,10 +577,13 @@ if (BUILD_SGLANG_SUBMODULE)
       "${SGLANG_KERNELS_SRCS_DIR}/jit_kernels/fused_gemma_qknorm_rope.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/jit_kernels/topk_v1.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/jit_kernels/kpool_topk_transform.cu"
+      "${SGLANG_KERNELS_SRCS_DIR}/jit_kernels/hisparse_spec.cu"
+      "${SGLANG_KERNELS_SRCS_DIR}/jit_kernels/copy_cache_planned.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/copy.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/dsv4_norm_rope.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/elementwise/concat_mla.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/gemm/awq_kernel.cu"
+      "${SGLANG_KERNELS_SRCS_DIR}/csrc/gemm/fused_wo_a_int8.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/moe/moe_align_kernel.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/moe/moe_fused_gate.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/moe/moe_topk_softmax_kernels.cu"
@@ -546,11 +612,27 @@ if (BUILD_SGLANG_SUBMODULE)
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/moe/kimi_k2_moe_fused_gate.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/moe/fused_qknorm_rope_kernel.cu"
       "${SGLANG_KERNELS_SRCS_DIR}/csrc/moe/moe_topk_sigmoid_kernels.cu"
-      "${SGLANG_KERNELS_SRCS_DIR}/csrc/mamba/causal_conv1d.cu")
+      "${SGLANG_KERNELS_SRCS_DIR}/csrc/mamba/causal_conv1d.cu"
+      "${SGLANG_KERNELS_SRCS_DIR}/jit_kernels/silu_and_mul_masked_post_quant.cu")
 
   set_gencode_flags_for_srcs(
     SRCS "${MCOPLIB_SGLANG_KERNEL_SRC}"
     CUDA_ARCHS "${CUDA_ARCHS}")
+
+  # Track the device-only loop, which is absent from the host depfile.
+  set_property(SOURCE "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/sparse_mla_q8kv8_prefill.cu"
+    APPEND PROPERTY OBJECT_DEPENDS
+    "${SGLANG_KERNELS_SRCS_DIR}/csrc/attention/sparse_mla_q8kv8_mid_tile_loop.inl")
+
+  # Preserve the validated fusion arithmetic environment.
+  foreach(DSV4_WO_A_SOURCE fused_wo_a_int8.cu)
+    set_property(SOURCE "${SGLANG_KERNELS_SRCS_DIR}/csrc/gemm/${DSV4_WO_A_SOURCE}"
+      APPEND PROPERTY COMPILE_OPTIONS "--prec-div=true" "--ftz=false")
+    if(DEFINED ENV{MACA_PATH})
+      set_property(SOURCE "${SGLANG_KERNELS_SRCS_DIR}/csrc/gemm/${DSV4_WO_A_SOURCE}"
+        APPEND PROPERTY COMPILE_OPTIONS "-Xdevice=-fno-fast-math" "-Xdevice=-ffp-contract=fast")
+    endif()
+  endforeach()
 
   define_gpu_extension_target(
     sgl_kernel

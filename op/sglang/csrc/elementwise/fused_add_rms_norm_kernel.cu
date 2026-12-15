@@ -16,6 +16,8 @@ limitations under the License.
 #include <ATen/cuda/CUDAContext.h>
 #include "utils.h"
 #include "norm.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 template<typename T>
 static __device__ __forceinline__ T float_to_dstT(float value) {
@@ -148,6 +150,77 @@ FusedAddRMSNormKernelOpt(T* __restrict__ input, T* __restrict__ residual,
   }
 }
 
+template<uint32_t VEC_SIZE, uint32_t NUM_REG, typename T, int NUM_THREADS, int MIN_BLOCKS = 8>
+__global__ void __launch_bounds__(NUM_THREADS, MIN_BLOCKS)
+FusedAddRMSNormKernelOptWarp(T* __restrict__ input, T* __restrict__ residual,
+                                    T* __restrict__ weight, const uint32_t d,
+                                    const uint32_t stride_input, const uint32_t stride_residual,
+                                    float weight_bias, float eps) {
+  float rms = 0;
+  constexpr uint32_t ROW_ELEMS = NUM_THREADS * VEC_SIZE * NUM_REG;
+  T * ptr_input = input + blockIdx.x * stride_input;
+  T* ptr_residual = residual + blockIdx.x * stride_residual;
+  T const* ptr_weight = weight;
+
+  float reg_input[NUM_REG][VEC_SIZE];
+  float ss = 0.0f;
+  uint32_t tid = threadIdx.x * VEC_SIZE;
+  uint32_t block_stride = NUM_THREADS * VEC_SIZE;
+  T local[NUM_REG][VEC_SIZE];
+  T reg_residual[NUM_REG][VEC_SIZE];
+  T local_weight[NUM_REG][VEC_SIZE];
+  #pragma unroll
+  for(uint32_t r = 0; r < NUM_REG; r++) {
+    uint32_t i = tid + r * block_stride;
+    copy<sizeof(T)*VEC_SIZE>((void*)(ptr_input + i), (void*)local[r]);
+    copy<sizeof(T)*VEC_SIZE>((void*)(ptr_residual + i), (void*)reg_residual[r]);
+    copy<sizeof(T)*VEC_SIZE>((void*)(ptr_weight + i), (void*)local_weight[r]);
+  }
+  #pragma unroll
+  for(uint32_t r = 0; r < NUM_REG; r++) {
+    #pragma unroll VEC_SIZE
+    for(uint32_t j = 0; j < VEC_SIZE; j++) {
+      float x = static_cast<float>(local[r][j]);
+      x += static_cast<float>(reg_residual[r][j]);
+      reg_residual[r][j] = float_to_dstT<T>(x);
+      ss += x * x;
+      reg_input[r][j] = x;
+    }
+    uint32_t i = tid + r * block_stride;
+    copy<sizeof(T)*VEC_SIZE>((void*)reg_residual[r], (void*)(ptr_residual + i));
+  }
+
+  constexpr int sm_size = NUM_THREADS >> 4;
+  __shared__ float sm_sum[sm_size];
+  #pragma unroll
+  for(int i = 8; i > 0; i >>= 1) {
+    ss += __shfl_down_sync_16(0xffffffffffffffff, ss, i);
+  }
+  int lane_id = threadIdx.x & 15;
+  int group_id = threadIdx.x >> 4;
+  if(lane_id == 0) {
+    sm_sum[group_id] = ss;
+  }
+  __syncthreads();
+  float tot = 0.0f;
+  #pragma unroll
+  for(int g = 0; g < sm_size; g++) {
+    tot += sm_sum[g];
+  }
+  rms = __builtin_mxc_rcpf(sqrtf(tot / (float)ROW_ELEMS + eps));
+
+  #pragma unroll
+  for(uint32_t r = 0; r < NUM_REG; r++) {
+    uint32_t i = tid + r * block_stride;
+    T reg_dst[VEC_SIZE];
+    #pragma unroll VEC_SIZE
+    for(uint32_t j = 0; j < VEC_SIZE; j++) {
+      reg_dst[j] = float_to_dstT<T>(reg_input[r][j] * rms * float(local_weight[r][j]));
+    }
+    copy<VEC_SIZE*sizeof(T)>((void*)reg_dst, (void*)(ptr_input + i));
+  }
+}
+
 template<typename T>
 int launch_fused_add_rmsnorm(T* input, T* residual, T* weight, uint32_t batch_size, uint32_t d,
                             uint32_t stride_input, uint32_t stride_residual, int num_ap, float eps = 1e-5,
@@ -168,13 +241,8 @@ int launch_fused_add_rmsnorm(T* input, T* residual, T* weight, uint32_t batch_si
     // small blocks -> many resident blocks per AP so the reduction barrier of one block
     // is hidden by the streaming loads/stores of others (barrier-bubble hiding).
     if(d == 4096 && N == 8) {
-        if(num1 >= 2) {
-          constexpr int NUM_THREADS = 1024;
-          FusedAddRMSNormKernelOpt<N/2, 1, T, NUM_THREADS><<<nblks, NUM_THREADS, 0, stream>>>(input, residual, weight, d, stride_input, stride_residual, weight_bias, eps);
-        } else {
-          constexpr int NUM_THREADS = 128;
-          FusedAddRMSNormKernelOpt<N, 4, T, NUM_THREADS><<<nblks, NUM_THREADS, 0, stream>>>(input, residual, weight, d, stride_input, stride_residual, weight_bias, eps);
-        }
+        constexpr int NUM_THREADS = 128;
+        FusedAddRMSNormKernelOptWarp<N, 4, T, NUM_THREADS><<<nblks, NUM_THREADS, 0, stream>>>(input, residual, weight, d, stride_input, stride_residual, weight_bias, eps);
         return 0;
     }
     
@@ -217,6 +285,8 @@ int launch_fused_add_rmsnorm(T* input, T* residual, T* weight, uint32_t batch_si
 
 void sgl_fused_add_rmsnorm(
     torch::Tensor input, torch::Tensor residual, torch::Tensor weight, double eps, bool enable_pdl) {
+  DEBUG_TRACE_PARAMS(input, residual, weight, eps, enable_pdl);
+  DEBUG_DUMP_PARAMS(input, residual, weight, eps, enable_pdl);
   CHECK_INPUT(input);
   CHECK_INPUT(residual);
   CHECK_INPUT(weight);
@@ -231,6 +301,7 @@ void sgl_fused_add_rmsnorm(
   CHECK_EQ(input.size(1), weight.size(0));
   unsigned int batch_size = input.size(0);
   unsigned int hidden_size = input.size(1);
+  if(batch_size == 0) return;
 
   cudaDeviceProp prop;
   int devId = device.index();

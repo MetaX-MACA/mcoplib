@@ -1,0 +1,11 @@
+{
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "num_tokens": [1, 64, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768],
+    "top_k": [6, 8],
+    "num_experts": [256, 384],
+    "block_size": [64],
+    "pad_sorted_token_ids": true,
+    "ignore_invalid_expert": true,
+    "dtype": "int32",
+    "samples": 100
+}

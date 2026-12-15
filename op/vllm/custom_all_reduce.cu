@@ -10,6 +10,9 @@
 
 #include "custom_all_reduce.cuh"
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 // Fake pointer type, must match fptr_t type in ops.h.
 // We use this type alias to indicate when pointers are passed in as int64_t.
 using fptr_t = int64_t;
@@ -18,6 +21,8 @@ static_assert(sizeof(void*) == sizeof(fptr_t));
 fptr_t init_custom_ar(const std::vector<fptr_t>& fake_ipc_ptrs,
                       torch::stable::Tensor& rank_data, int64_t rank,
                       bool fully_connected) {
+  DEBUG_TRACE_PARAMS(fake_ipc_ptrs, rank_data, rank, fully_connected);
+  DEBUG_DUMP_PARAMS(fake_ipc_ptrs, rank_data, rank, fully_connected);
   int world_size = fake_ipc_ptrs.size();
   if (world_size > vllm::kMaxCustomCollectiveRanks)
     throw std::invalid_argument("world size > 16 is not supported");
@@ -71,6 +76,8 @@ bool _is_weak_contiguous(torch::stable::Tensor& t) {
 void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
                 torch::stable::Tensor& out, fptr_t _reg_buffer,
                 int64_t reg_buffer_sz_bytes) {
+  DEBUG_TRACE_PARAMS(_fa, inp, out, _reg_buffer, reg_buffer_sz_bytes);
+  DEBUG_DUMP_PARAMS(_fa, inp, out, _reg_buffer, reg_buffer_sz_bytes);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   const torch::stable::accelerator::DeviceGuard device_guard(
       inp.get_device_index());
@@ -118,12 +125,16 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
 }
 
 void dispose(fptr_t _fa) {
+  DEBUG_TRACE_PARAMS(_fa);
+  DEBUG_DUMP_PARAMS(_fa);
   delete reinterpret_cast<vllm::CustomAllreduce*>(_fa);
 }
 
 int64_t meta_size() { return sizeof(vllm::Signal); }
 
 void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
+  DEBUG_TRACE_PARAMS(_fa, fake_ipc_ptrs);
+  DEBUG_DUMP_PARAMS(_fa, fake_ipc_ptrs);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   STD_TORCH_CHECK(fake_ipc_ptrs.size() == fa->world_size_);
   void* ipc_ptrs[vllm::kMaxCustomCollectiveRanks];
@@ -136,6 +147,8 @@ void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
 // Use vector<int64_t> to represent byte data for python binding compatibility.
 std::tuple<std::vector<int64_t>, std::vector<int64_t>>
 get_graph_buffer_ipc_meta(fptr_t _fa) {
+  DEBUG_TRACE_PARAMS(_fa);
+  DEBUG_DUMP_PARAMS(_fa);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   auto [handle, offsets] = fa->get_graph_buffer_ipc_meta();
   std::vector<int64_t> bytes(handle.begin(), handle.end());
@@ -146,6 +159,8 @@ get_graph_buffer_ipc_meta(fptr_t _fa) {
 void register_graph_buffers(fptr_t _fa,
                             const std::vector<std::vector<int64_t>>& handles,
                             const std::vector<std::vector<int64_t>>& offsets) {
+  DEBUG_TRACE_PARAMS(_fa, handles, offsets);
+  DEBUG_DUMP_PARAMS(_fa, handles, offsets);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   std::vector<std::string> bytes;
   bytes.reserve(handles.size());
@@ -158,6 +173,8 @@ void register_graph_buffers(fptr_t _fa,
 
 std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
     int64_t size) {
+  DEBUG_TRACE_PARAMS(size);
+  DEBUG_DUMP_PARAMS(size);
   int device_index;
   STD_TORCH_CHECK(cudaGetDevice(&device_index));
   const torch::stable::accelerator::DeviceGuard device_guard(device_index);
@@ -191,6 +208,8 @@ std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
 }
 
 fptr_t open_mem_handle(torch::stable::Tensor& mem_handle) {
+  DEBUG_TRACE_PARAMS(mem_handle);
+  DEBUG_DUMP_PARAMS(mem_handle);
   void* ipc_ptr;
   STD_TORCH_CHECK(cudaIpcOpenMemHandle(
       (void**)&ipc_ptr,
@@ -200,5 +219,7 @@ fptr_t open_mem_handle(torch::stable::Tensor& mem_handle) {
 }
 
 void free_shared_buffer(fptr_t buffer) {
+  DEBUG_TRACE_PARAMS(buffer);
+  DEBUG_DUMP_PARAMS(buffer);
   STD_TORCH_CHECK(cudaFree(reinterpret_cast<void*>(buffer)));
 }

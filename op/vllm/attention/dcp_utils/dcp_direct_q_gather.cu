@@ -3,13 +3,15 @@
 // Direct symmetric-memory DCP query gather into the consumer-final buffer.
 
 #include <torch/headeronly/core/ScalarType.h>
-#include <torch/library.h>
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/stable/library.h>
+#include "../../torch_utils.h"
 
 #include <cstdio>
 
 #include "dcp_direct_common.cuh"
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -80,62 +82,64 @@ __global__ void direct_dcp_q_gather_multimem_kernel(
   }
 }
 
-void direct_dcp_q_gather(const torch::Tensor& local_query,
-                         torch::Tensor& final_query,
-                         torch::Tensor& received_signal,
-                         torch::Tensor& completion,
-                         torch::Tensor& epoch, int64_t world_size,
+void direct_dcp_q_gather(const torch::stable::Tensor& local_query,
+                         torch::stable::Tensor& final_query,
+                         torch::stable::Tensor& received_signal,
+                         torch::stable::Tensor& completion,
+                         torch::stable::Tensor& epoch, int64_t world_size,
                          int64_t rank, int64_t max_num_tokens,
                          int64_t padded_num_heads, int64_t query_mc_ptr,
                          int64_t signal_mc_ptr) {
-  using torch::ScalarType;
+  DEBUG_TRACE_PARAMS(local_query, final_query, received_signal, completion, epoch, world_size, rank, max_num_tokens, padded_num_heads, query_mc_ptr, signal_mc_ptr);
+  DEBUG_DUMP_PARAMS(local_query, final_query, received_signal, completion, epoch, world_size, rank, max_num_tokens, padded_num_heads, query_mc_ptr, signal_mc_ptr);
+  using torch::headeronly::ScalarType;
 
-  TORCH_CHECK(local_query.is_cuda(), "local query must be a CUDA tensor");
+  STD_TORCH_CHECK(local_query.is_cuda(), "local query must be a CUDA tensor");
   ScalarType dtype = local_query.scalar_type();
-  TORCH_CHECK(local_query.dim() == 3,
+  STD_TORCH_CHECK(local_query.dim() == 3,
                   "local query must have shape [T,H,D]");
-  TORCH_CHECK(world_size > 1, "world_size must be greater than 1");
-  TORCH_CHECK(rank >= 0 && rank < world_size, "invalid rank");
+  STD_TORCH_CHECK(world_size > 1, "world_size must be greater than 1");
+  STD_TORCH_CHECK(rank >= 0 && rank < world_size, "invalid rank");
 
   int64_t num_tokens = local_query.size(0);
   int64_t heads_per_rank = local_query.size(1);
   int64_t head_dim = local_query.size(2);
   int64_t gathered_num_heads = world_size * heads_per_rank;
   int64_t element_size = local_query.element_size();
-  TORCH_CHECK(num_tokens > 0 && num_tokens <= max_num_tokens,
+  STD_TORCH_CHECK(num_tokens > 0 && num_tokens <= max_num_tokens,
                   "token count exceeds symmetric q-gather buffer capacity");
-  TORCH_CHECK(heads_per_rank > 0 && head_dim > 0,
+  STD_TORCH_CHECK(heads_per_rank > 0 && head_dim > 0,
                   "query head dimensions must be positive");
-  TORCH_CHECK(padded_num_heads >= gathered_num_heads,
+  STD_TORCH_CHECK(padded_num_heads >= gathered_num_heads,
                   "padded query heads must cover all gathered heads");
-  TORCH_CHECK(local_query.stride(2) == 1 &&
+  STD_TORCH_CHECK(local_query.stride(2) == 1 &&
                       local_query.stride(1) == head_dim &&
                       local_query.stride(0) >= heads_per_rank * head_dim,
                   "local query must have packed heads");
 
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       final_query.is_cuda() && final_query.scalar_type() == dtype &&
           final_query.is_contiguous() && final_query.dim() == 3 &&
           final_query.size(0) == num_tokens &&
           final_query.size(1) == gathered_num_heads &&
           final_query.size(2) == head_dim,
       "final query must be contiguous with shape [T,world_size*H,D]");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       received_signal.is_cuda() && received_signal.is_contiguous() &&
           received_signal.scalar_type() == ScalarType::Int &&
           received_signal.dim() == 2 && received_signal.size(0) == 2 &&
           received_signal.size(1) == world_size,
       "received signal has the wrong symmetric buffer layout");
-  TORCH_CHECK(completion.is_cuda() && completion.is_contiguous() &&
+  STD_TORCH_CHECK(completion.is_cuda() && completion.is_contiguous() &&
                       completion.scalar_type() == ScalarType::Int &&
                       completion.numel() == 1,
                   "completion counter must be one CUDA int32 tensor");
-  TORCH_CHECK(epoch.is_cuda() && epoch.is_contiguous() &&
+  STD_TORCH_CHECK(epoch.is_cuda() && epoch.is_contiguous() &&
                       epoch.scalar_type() == ScalarType::Long &&
                       epoch.numel() == 1,
                   "epoch must be a one-element CUDA int64 tensor");
   int64_t device_index = local_query.device().index();
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       final_query.device().index() == device_index &&
           received_signal.device().index() == device_index &&
           completion.device().index() == device_index &&
@@ -153,14 +157,14 @@ void direct_dcp_q_gather(const torch::Tensor& local_query,
           0 &&
       query_token_stride_bytes % sizeof(uint4) == 0 &&
       bytes_per_token % sizeof(uint4) == 0;
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       vectorized,
       "direct DCP q-gather requires 16-byte-aligned pointers and strides");
-  TORCH_CHECK(query_mc_ptr != 0 && signal_mc_ptr != 0,
+  STD_TORCH_CHECK(query_mc_ptr != 0 && signal_mc_ptr != 0,
                   "direct DCP q-gather requires multicast pointers");
 
-  at::cuda::OptionalCUDAGuard const device_guard(device_index);
-  auto stream = at::cuda::getCurrentCUDAStream(device_index);
+  torch::stable::accelerator::DeviceGuard const device_guard(device_index);
+  cudaStream_t stream = ::get_current_cuda_stream(device_index);
   constexpr int kThreads = 256;
   int64_t blocks = num_tokens < world_size ? num_tokens : world_size;
   if (blocks > 1) {
@@ -184,7 +188,7 @@ void direct_dcp_q_gather(const torch::Tensor& local_query,
 
 }  // namespace
 
-TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_q_gather_ops) {
+STABLE_TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_q_gather_ops) {
   direct_dcp_q_gather_ops.def(
       "direct_dcp_q_gather("
       "Tensor local_query, Tensor! final_query, Tensor! received_signal, "
@@ -193,6 +197,6 @@ TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_q_gather_ops) {
       "int padded_num_heads, int query_mc_ptr, int signal_mc_ptr) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_q_gather_ops) {
-  direct_dcp_q_gather_ops.impl("direct_dcp_q_gather", torch::kCUDA, direct_dcp_q_gather);
+STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_q_gather_ops) {
+  direct_dcp_q_gather_ops.impl("direct_dcp_q_gather", TORCH_BOX(&direct_dcp_q_gather));
 }

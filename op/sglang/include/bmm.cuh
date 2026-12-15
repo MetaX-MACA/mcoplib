@@ -41,10 +41,6 @@ namespace fused_mla {
 
                 *((PackTypeInt2*)b_cache) = *(PackTypeInt2*)(w_kc + b_offset);
                 *((PackTypeInt2*)(b_cache) + 1) = *(PackTypeInt2*)(w_kc + b_offset + QK_NOPE_HEAD_DIM);
-                // if (wave_idx == 0 && wave_group_idx == 0 && wave_group_lane == 0 && ndx == 0) {
-                //     printf("kiter %d, Load B k = %d, %f,%f\n", kdx, k, __bfloat162float(load_kn[0]), __bfloat162float(load_kn[1]));
-                // }
-
                 //Load a
                 //Assume that BLOCKS_M=1
                 //TODO: if BLOCKS_M > 1, we should add a M loop here
@@ -57,10 +53,7 @@ namespace fused_mla {
                 //Do mma
                 mma_16x16x16<scalar_t>(*(PackTypeInt2*)a_cache, *(PackTypeInt2*)b_cache[0], *(PackTypeInt4*)C[0]);
                 mma_16x16x16<scalar_t>(*(PackTypeInt2*)a_cache, *(PackTypeInt2*)b_cache[1], *(PackTypeInt4*)C[1]);
-                // if (wave_idx == 0 && wave_group_idx == 0 && wave_group_lane == 0 && ndx == 0) {
-                //     printf("kiter = %d, Load A %f,%f,%f,%f\n", kdx, __bfloat162float(a_cache[0]), __bfloat162float(a_cache[1]), __bfloat162float(a_cache[2]), __bfloat162float(a_cache[3]));
-                //     printf("kiter = %d, Out C %f,%f,%f,%f\n", kdx, C[0][0], C[0][1], C[0][2], C[0][3]);
-                // }
+    
             }
 
             //Save result to gvm

@@ -18,6 +18,8 @@
 #include <torch/all.h>
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #define OP_M 16
 #define OP_N 8
@@ -678,6 +680,8 @@ void qserve_w4a8_per_group_gemm(
     const torch::Tensor& _wscales,
     const torch::Tensor& _ascales,
     torch::Tensor& _out_feats) {
+  DEBUG_TRACE_PARAMS(_in_feats, _kernel, _zeros, _scales_i8, _wscales, _ascales, _out_feats);
+  DEBUG_DUMP_PARAMS(_in_feats, _kernel, _zeros, _scales_i8, _wscales, _ascales, _out_feats);
   // Check input tensor
   TORCH_CHECK(_in_feats.is_cuda(), "_in_feats must be a CUDA tensor");
   TORCH_CHECK(_in_feats.dim() == 2, "_in_feats must be a 2D tensor");

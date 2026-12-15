@@ -26,22 +26,11 @@ def _op_available():
 
 
 def _detect_fp8_dtype(device):
-    x = torch.zeros(1, 64, dtype=torch.bfloat16, device=device)
-    weight = torch.ones(64, dtype=torch.bfloat16, device=device)
-    scales = torch.empty(1, 1, dtype=torch.float32, device=device)
-
-    for fp8_dtype in [FP8_E4M3, FP8_E4M3FNUZ]:
-        out = torch.empty(1, 64, dtype=fp8_dtype, device=device)
-        try:
-            torch.ops._C.rms_norm_per_block_quant(out, x, weight, scales, EPS, None, None, 64, False)
-            torch.cuda.synchronize(device)
-            return fp8_dtype
-        except RuntimeError as e:
-            if "Expected out.dtype" in str(e):
-                continue
-            raise
-
-    raise RuntimeError("Unable to detect supported FP8 dtype")
+    """The build's fp8 dtype. is_fp8_ocp() is hardcoded true in
+    quantization/w8a8/fp8/common.cuh and the non-ROCm dispatch table
+    (dispatch_utils.h) only registers Float8_e4m3fn, so e4m3fn is the
+    only fp8 dtype this backend supports. No probing needed."""
+    return FP8_E4M3
 
 
 def _get_quant_dtype(quant_dtype_name, device):
@@ -225,3 +214,67 @@ def test_rms_norm_per_block_quant(num_tokens, hidden_size, dtype, quant_dtype_na
         torch.testing.assert_close(ops_residual, ref_residual_calc, atol=1e-2, rtol=1e-2)
 
     print("PASS")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(not _op_available(), reason="rms_norm_per_block_quant is not available")
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("group_size", GROUP_SIZES)
+@pytest.mark.parametrize("add_residual", [False, True])
+@pytest.mark.parametrize("is_scale_transposed", [False, True])
+def test_int8_quantization_keeps_sign_and_saturation(
+        dtype, group_size, add_residual, is_scale_transposed):
+    """Deterministic regression for the ``float_to_int8_rn`` signedness fix.
+
+    The helper used to hold its result in a ``uint32_t``.  The unsigned
+    comparisons then sent every value in [0, 127] to -128 and every negative
+    value to 127, i.e. a uniform positive row came back all -128.  A uniform
+    row makes |value / scale| == 127 for every element, so the correct codes
+    are exactly +127 / -127 and the bug is visible without any tolerance.
+    """
+    device = CUDA_DEVICES[0]
+    torch.cuda.set_device(device)
+    hidden_size = 1024
+    num_tokens = 4
+    num_groups = hidden_size // group_size
+
+    input = torch.zeros(num_tokens, hidden_size, dtype=dtype, device=device)
+    input[0] = 1.0
+    input[1] = -1.0
+    input[2] = torch.where(
+        torch.arange(hidden_size, device=device) % 2 == 0, 1.0, -1.0)
+    # Non-uniform group: amax is 1.0, so 0.25 maps to 127 * 0.25 = 31.75 and
+    # rounds away from zero to +-32.  The quarter-step keeps the check clear of
+    # the 0.5 rounding boundary.
+    input[3, 0] = 1.0
+    input[3, 1] = -1.0
+    input[3, 2] = 0.25
+    input[3, 3] = -0.25
+
+    weight = torch.ones(hidden_size, dtype=dtype, device=device)
+    residual = torch.zeros_like(input) if add_residual else None
+    scales = _make_scale_tensor(num_tokens, num_groups, device, is_scale_transposed)
+    out = torch.empty(num_tokens, hidden_size, dtype=torch.int8, device=device)
+
+    torch.ops._C.rms_norm_per_block_quant(
+        out, input, weight, scales, EPS, None, residual, group_size,
+        is_scale_transposed)
+    torch.cuda.synchronize(device)
+
+    codes = out.to(torch.int16)
+    assert torch.all(codes[0] == INT8_MAX), \
+        f"uniform positive row got {codes[0].unique().tolist()}"
+    assert torch.all(codes[1] == -INT8_MAX), \
+        f"uniform negative row got {codes[1].unique().tolist()}"
+    assert torch.all(codes[2, 0::2] == INT8_MAX)
+    assert torch.all(codes[2, 1::2] == -INT8_MAX)
+
+    assert codes[3, 0] == INT8_MAX
+    assert codes[3, 1] == -INT8_MAX
+    assert codes[3, 2] == 32
+    assert codes[3, 3] == -32
+    assert torch.all(codes[3, 4:] == 0)
+
+    if add_residual:
+        # Residual is written with x + residual; zero residual keeps x.
+        torch.testing.assert_close(residual, input, atol=0.0, rtol=0.0)

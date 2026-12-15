@@ -136,6 +136,16 @@ __global__ void std_no_mask_kernel(const T* __restrict input, const D* __restric
     }
 }
 
+// 文档《mcoplib算子说明书》规定第二输出是总体标准差 σ=√(Σ(x−μ)²/(W·H))。
+// 上面的 std kernel 通过 atomicAdd 跨 block 累加，得到的是方差；只能在最后统一开一次方。
+// 负数/NaN 保护：浮点累加可能得到极小的负值，此时按 0 处理，避免 sqrt 出 NaN。
+template <typename D>
+__global__ void meanstdev_sqrt_inplace(D* p)
+{
+    D v = *p;
+    *p = (v > (D)0) ? (D)sqrt((double)v) : (D)0;
+}
+
 template<typename T, typename D>
 void MeanStdevOp(const T* __restrict input, D* __restrict mean, D* __restrict std, int width, int height, int stride, cudaStream_t stream)
 {
@@ -144,8 +154,11 @@ void MeanStdevOp(const T* __restrict input, D* __restrict mean, D* __restrict st
     constexpr int N = 16 / sizeof(T);
     int64_t gridsize = (num_elems + num_threads * N - 1) / (num_threads * N);
     D scale = (D)1.0 / (D)(width*height);
+    cudaMemsetAsync(mean, 0, sizeof(D), stream);
+    cudaMemsetAsync(std, 0, sizeof(D), stream);
     mean_no_mask_kernel<T, D, num_threads><<<gridsize, num_threads, 0, stream>>>(input, mean, width, height, stride, scale);
     std_no_mask_kernel<T, D, num_threads><<<gridsize, num_threads, 0, stream>>>(input, mean, std, width, height, stride, scale);
+    meanstdev_sqrt_inplace<D><<<1, 1, 0, stream>>>(std);
 }
 
 template void MeanStdevOp<uchar, float>(const uchar* __restrict input, float* __restrict mean, float* __restrict std, int width, int height, int stride, cudaStream_t stream);

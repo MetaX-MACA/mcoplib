@@ -22,11 +22,15 @@ class FusedBiasGelu(torch.autograd.Function):
 
         (input, bias) = ctx.saved_tensors
 
-        grad_input = api.fused_gelu_bwd(input, grad_output, bias)
-        return grad_input
+        gx = api.fused_gelu_bwd(input, grad_output, bias)
+        gb = gx.sum(dim=tuple(range(gx.dim() - 1)))
+        return gx, gb
 
 
 def fused_apply_bias_gelu(
-    t: torch.Tensor
+    t: torch.Tensor,
+    bias: torch.Tensor = None,
 ) -> torch.Tensor:
-    return FusedBiasGelu.apply(t)
+    if bias is None:
+        bias = torch.zeros(t.shape[-1], dtype=t.dtype, device=t.device)
+    return FusedBiasGelu.apply(t, bias)

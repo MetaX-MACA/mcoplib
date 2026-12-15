@@ -1,4 +1,6 @@
 import sys
+
+import pytest
 import torch
 
 import mcoplib._moe_C  # noqa: F401  registers torch.ops._moe_C.topk_softmax
@@ -140,3 +142,94 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ============================================================
+# Row-padded gating_output (vLLM 0.34): Inductor can hand the router a
+# view whose row stride is larger than num_experts, e.g. a [M, 60] view of
+# a [M, 64] GEMM output. The fused fast paths require packed rows, so the
+# launcher must fall back to the stride-aware unfused path.
+# ============================================================
+
+def _row_padded_reference(gating, topk, sigmoid, routed_scaling_factor=1.0):
+    if sigmoid:
+        scores = torch.sigmoid(gating.float())
+    else:
+        scores = torch.softmax(gating.float(), dim=-1)
+    topk_weights, topk_ids = torch.topk(scores, topk, dim=-1)
+    if sigmoid:
+        topk_weights = topk_weights * routed_scaling_factor
+    return topk_weights, topk_ids
+
+
+def _check_selected_probs(gating, weights, indices, sigmoid):
+    """Every selected expert's weight must equal its reference probability.
+
+    This validates that the stride-aware path reads the right row elements,
+    independent of tie-breaking order between the fused and unfused kernels.
+    """
+    scores = (torch.sigmoid(gating.float()) if sigmoid
+              else torch.softmax(gating.float(), dim=-1))
+    gathered = scores.gather(1, indices.long())
+    torch.testing.assert_close(weights, gathered, rtol=1e-5, atol=1e-6)
+    num_tokens, topk = indices.shape
+    for r in range(num_tokens):
+        row = indices[r].tolist()
+        assert len(set(row)) == topk, "duplicate expert ids"
+        assert all(0 <= e < gating.shape[1] for e in row), "expert id out of range"
+
+
+@pytest.mark.parametrize("num_experts,padding", [(60, 4), (128, 32), (288, 24)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_topk_softmax_row_padded(num_experts, padding, dtype):
+    device = "cuda"
+    num_tokens, topk = 7, 4
+    base = torch.randn(num_tokens, num_experts + padding, dtype=dtype,
+                       device=device)
+    gating = base[:, :num_experts]  # stride(0) = num_experts + padding
+    assert gating.stride(0) != num_experts and gating.stride(1) == 1
+
+    topk_weights = torch.empty(num_tokens, topk, dtype=torch.float32,
+                               device=device)
+    topk_indices = torch.empty(num_tokens, topk, dtype=torch.int32,
+                               device=device)
+    token_expert_indices = torch.empty(num_tokens, topk, dtype=torch.int32,
+                                       device=device)
+    torch.ops._moe_C.topk_softmax(topk_weights, topk_indices,
+                                  token_expert_indices, gating, False, None,
+                                  None)
+    _check_selected_probs(gating, topk_weights, topk_indices, sigmoid=False)
+
+    if dtype == torch.float32:
+        ref_w, ref_i = _row_padded_reference(gating, topk, sigmoid=False)
+        torch.testing.assert_close(topk_weights, ref_w, rtol=1e-5, atol=1e-6)
+        assert torch.equal(topk_indices, ref_i.to(torch.int32))
+
+
+@pytest.mark.parametrize("num_experts,padding", [(60, 4), (256, 64)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_topk_sigmoid_row_padded(num_experts, padding, dtype):
+    device = "cuda"
+    num_tokens, topk = 7, 4
+    base = torch.randn(num_tokens, num_experts + padding, dtype=dtype,
+                       device=device)
+    gating = base[:, :num_experts]
+    assert gating.stride(0) != num_experts
+
+    topk_weights = torch.empty(num_tokens, topk, dtype=torch.float32,
+                               device=device)
+    topk_indices = torch.empty(num_tokens, topk, dtype=torch.int32,
+                               device=device)
+    token_expert_indices = torch.empty(num_tokens, topk, dtype=torch.int32,
+                                       device=device)
+    torch.ops._moe_C.topk_sigmoid(topk_weights, topk_indices,
+                                  token_expert_indices, gating, False, None,
+                                  1.0, None)
+    _check_selected_probs(gating, topk_weights, topk_indices, sigmoid=True)
+
+    if dtype == torch.float32:
+        ref_w, ref_i = _row_padded_reference(gating, topk, sigmoid=True)
+        torch.testing.assert_close(topk_weights, ref_w, rtol=1e-5, atol=1e-6)
+        assert torch.equal(topk_indices, ref_i.to(torch.int32))

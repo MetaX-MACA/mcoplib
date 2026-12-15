@@ -1,29 +1,36 @@
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
 // Persistent TopK kernel for DeepSeek V3 sparse attention indexer.
 // See persistent_topk.cuh for kernel implementation.
-
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include "ops.h"
+#include "torch_utils.h"
 
 #ifndef USE_ROCM
   #include "persistent_topk.cuh"
+  #include "sampled_topk.cuh"
 #endif
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
 #ifndef USE_ROCM
 template <int TopK>
-void launch_persistent_topk(const torch::Tensor& logits,
-                            const torch::Tensor& lengths, torch::Tensor& output,
-                            torch::Tensor& workspace, int64_t max_seq_len) {
+void launch_persistent_topk(const torch::stable::Tensor& logits,
+                            const torch::stable::Tensor& lengths, torch::stable::Tensor& output,
+                            torch::stable::Tensor& workspace, int64_t max_seq_len) {
   namespace P = vllm::persistent;
 
-  at::cuda::OptionalCUDAGuard const device_guard(logits.device());
+  torch::stable::accelerator::DeviceGuard const device_guard(logits.get_device_index());
   const int64_t num_rows = logits.size(0);
   const int64_t stride = logits.stride(0);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  cudaStream_t stream = ::get_current_cuda_stream();
 
   static int num_sms = 0;
   static int max_smem_per_block = 0;
@@ -36,23 +43,38 @@ void launch_persistent_topk(const torch::Tensor& logits,
   }
 
   constexpr size_t kFilteredTopKMinSmem = sizeof(int) * 2 * (7 * 1024) + 2048;
-  if (num_rows > 32 && max_smem_per_block >= kFilteredTopKMinSmem) {
+  // Allow static fallback storage in addition to the 128 KiB dynamic buffer.
+  if (num_rows > 64 &&
+      max_seq_len >= vllm::sampled_topk::kMinSampledLength<TopK> &&
+      max_smem_per_block >= 144 * 1024) {
+    auto kernel = vllm::sampled_topk::sampled_topk_kernel<TopK>;
+    constexpr size_t smem_size =
+        vllm::filtered_topk::FILTERED_TOPK_SMEM_DYNAMIC;
+    cudaError_t status = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+    STD_TORCH_CHECK(status == cudaSuccess,
+                    "sampled_topk smem failed: ", cudaGetErrorString(status));
+    kernel<<<num_rows, vllm::sampled_topk::kThreads, smem_size, stream>>>(
+        logits.const_data_ptr<float>(), lengths.const_data_ptr<int32_t>(),
+        output.mutable_data_ptr<int32_t>(), stride,
+        static_cast<int>(std::min(max_seq_len, logits.size(1))));
+  } else if (num_rows > 32 && max_smem_per_block >= kFilteredTopKMinSmem) {
     // 确保即使以后移植到更小显存的卡也能准确报错
-    TORCH_CHECK(max_smem_per_block >= kFilteredTopKMinSmem,
+    STD_TORCH_CHECK(max_smem_per_block >= kFilteredTopKMinSmem,
                 "persistent_topk would oversubscribe and the FilteredTopK "
                 "fallback requires >= ", kFilteredTopKMinSmem,
                 " bytes smem per block (have ", max_smem_per_block, ").");
 
     cudaError_t status =
         vllm::FilteredTopKRaggedTransform<float, int32_t, TopK>(
-            logits.data_ptr<float>(), output.data_ptr<int32_t>(),
-            lengths.data_ptr<int32_t>(), static_cast<uint32_t>(num_rows),
+            logits.mutable_data_ptr<float>(), output.mutable_data_ptr<int32_t>(),
+            lengths.mutable_data_ptr<int32_t>(), static_cast<uint32_t>(num_rows),
             static_cast<uint32_t>(TopK), static_cast<uint32_t>(stride), stream);
-    TORCH_CHECK(status == cudaSuccess,
+    STD_TORCH_CHECK(status == cudaSuccess,
                 "FilteredTopK failed: ", cudaGetErrorString(status));
   } else {
-    TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
-    TORCH_CHECK(workspace.dtype() == torch::kUInt8, "workspace must be uint8");
+    STD_TORCH_CHECK(workspace.is_cuda(), "workspace must be CUDA tensor");
+    STD_TORCH_CHECK(workspace.scalar_type() == torch::headeronly::ScalarType::Byte, "workspace must be uint8");
 
     int effective_max_smem;
     if (num_rows <= 4) {
@@ -108,7 +130,7 @@ void launch_persistent_topk(const torch::Tensor& logits,
           &occupancy, P::persistent_topk_kernel<TopK, 1>, P::kThreadsPerBlock,
           smem_size);
     }
-    TORCH_CHECK(occ_err == cudaSuccess,
+    STD_TORCH_CHECK(occ_err == cudaSuccess,
                 "persistent_topk occupancy query failed: ",
                 cudaGetErrorString(occ_err));
     if (occupancy < 1) occupancy = 1;
@@ -137,29 +159,28 @@ void launch_persistent_topk(const torch::Tensor& logits,
     if (num_groups == 0) num_groups = 1;
     uint32_t total_ctas = num_groups * ctas_per_group;
 
-    // If the cooperative launch wouldn't fit, fall back to FilteredTopK
-    // instead of deadlocking. Only relevant when needs_cooperative.
+    // If the cooperative launch wouldn't fit, use the generic decode kernel on
+    // low-smem devices or FilteredTopK where its 128 KiB requirement is met.
     if (needs_cooperative && total_ctas > hw_resident_cap) {
-      TORCH_CHECK(max_smem_per_block >= kFilteredTopKMinSmem,
-                  "persistent_topk would oversubscribe and the FilteredTopK "
-                  "fallback requires >= ", kFilteredTopKMinSmem,
-                  " bytes smem per block (have ", max_smem_per_block, "). total_ctas=", total_ctas,
-                  " > num_sms*occupancy=", hw_resident_cap, " (TopK=", TopK,
-                  ", vec_size=", vec_size, ", ctas_per_group=", ctas_per_group,
-                  ", smem=", smem_size, ").");
+      if (max_smem_per_block < 128 * 1024) {
+        const int64_t next_n = lengths.dim() == 2 ? lengths.size(1) : 1;
+        top_k_per_row_decode(logits, next_n, lengths, output, num_rows,
+                             logits.stride(0), logits.stride(1), TopK);
+        return;
+      }
       cudaError_t status =
           vllm::FilteredTopKRaggedTransform<float, int32_t, TopK>(
-              logits.data_ptr<float>(), output.data_ptr<int32_t>(),
-              lengths.data_ptr<int32_t>(), static_cast<uint32_t>(num_rows),
+              logits.mutable_data_ptr<float>(), output.mutable_data_ptr<int32_t>(),
+              lengths.mutable_data_ptr<int32_t>(), static_cast<uint32_t>(num_rows),
               static_cast<uint32_t>(TopK), static_cast<uint32_t>(stride),
               stream);
-      TORCH_CHECK(status == cudaSuccess,
+      STD_TORCH_CHECK(status == cudaSuccess,
                   "FilteredTopK fallback failed: ", cudaGetErrorString(status));
       return;
     }
 
     size_t state_bytes = num_groups * sizeof(P::RadixRowState);
-    TORCH_CHECK(workspace.size(0) >= static_cast<int64_t>(state_bytes),
+    STD_TORCH_CHECK(workspace.size(0) >= static_cast<int64_t>(state_bytes),
                 "workspace too small, need ", state_bytes, " bytes");
 
     // Zero the per-group RadixRowState region before launch — only when the
@@ -179,22 +200,22 @@ void launch_persistent_topk(const torch::Tensor& logits,
     //      first red_release. cudaMemsetAsync is stream-ordered: the zero
     //      is globally visible before any CTA runs.
     if (needs_cooperative) {
-      cudaError_t mz_err = cudaMemsetAsync(workspace.data_ptr<uint8_t>(), 0,
+      cudaError_t mz_err = cudaMemsetAsync(workspace.mutable_data_ptr<uint8_t>(), 0,
                                            state_bytes, stream);
-      TORCH_CHECK(mz_err == cudaSuccess,
+      STD_TORCH_CHECK(mz_err == cudaSuccess,
                   "row_states memset failed: ", cudaGetErrorString(mz_err));
     }
 
     P::PersistentTopKParams params;
-    params.input = logits.data_ptr<float>();
-    params.output = output.data_ptr<int32_t>();
-    params.lengths = lengths.data_ptr<int32_t>();
+    params.input = logits.mutable_data_ptr<float>();
+    params.output = output.mutable_data_ptr<int32_t>();
+    params.lengths = lengths.mutable_data_ptr<int32_t>();
     params.num_rows = static_cast<uint32_t>(num_rows);
     params.stride = static_cast<uint32_t>(stride);
     params.top_k = static_cast<uint32_t>(TopK);
     params.chunk_size = chunk_size;
     params.row_states =
-        reinterpret_cast<P::RadixRowState*>(workspace.data_ptr<uint8_t>());
+        reinterpret_cast<P::RadixRowState*>(workspace.mutable_data_ptr<uint8_t>());
     params.ctas_per_group = ctas_per_group;
     params.max_seq_len = static_cast<uint32_t>(max_seq_len);
 
@@ -203,7 +224,7 @@ void launch_persistent_topk(const torch::Tensor& logits,
       auto kernel = &P::persistent_topk_kernel<TOPK_VAL, VS>;                 \
       cudaError_t err = cudaFuncSetAttribute(                                 \
           kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);    \
-      TORCH_CHECK(err == cudaSuccess,                                         \
+      STD_TORCH_CHECK(err == cudaSuccess,                                         \
                   "Failed to set smem: ", cudaGetErrorString(err));           \
       kernel<<<total_ctas, P::kThreadsPerBlock, smem_size, stream>>>(params); \
     } while (0)
@@ -219,40 +240,42 @@ void launch_persistent_topk(const torch::Tensor& logits,
   }
 
   cudaError_t err = cudaGetLastError();
-  TORCH_CHECK(err == cudaSuccess,
+  STD_TORCH_CHECK(err == cudaSuccess,
               "persistent_topk failed: ", cudaGetErrorString(err));
 }
 #endif
 
 }  // anonymous namespace
 
-void persistent_topk(const torch::Tensor& logits, const torch::Tensor& lengths,
-                     torch::Tensor& output, torch::Tensor& workspace, int64_t k,
+void persistent_topk(const torch::stable::Tensor& logits, const torch::stable::Tensor& lengths,
+                     torch::stable::Tensor& output, torch::stable::Tensor& workspace, int64_t k,
                      int64_t max_seq_len) {
+  DEBUG_TRACE_PARAMS(logits, lengths, output, workspace, k, max_seq_len);
+  DEBUG_DUMP_PARAMS(logits, lengths, output, workspace, k, max_seq_len);
 #ifndef USE_ROCM
-  TORCH_CHECK(logits.is_cuda(), "logits must be CUDA tensor");
-  TORCH_CHECK(lengths.is_cuda(), "lengths must be CUDA tensor");
-  TORCH_CHECK(output.is_cuda(), "output must be CUDA tensor");
-  TORCH_CHECK(logits.dtype() == torch::kFloat32, "Only float32 supported");
-  TORCH_CHECK(lengths.dtype() == torch::kInt32, "lengths must be int32");
-  TORCH_CHECK(output.dtype() == torch::kInt32, "output must be int32");
-  TORCH_CHECK(logits.dim() == 2, "logits must be 2D");
-  TORCH_CHECK(lengths.dim() == 1 || lengths.dim() == 2,
+  STD_TORCH_CHECK(logits.is_cuda(), "logits must be CUDA tensor");
+  STD_TORCH_CHECK(lengths.is_cuda(), "lengths must be CUDA tensor");
+  STD_TORCH_CHECK(output.is_cuda(), "output must be CUDA tensor");
+  STD_TORCH_CHECK(logits.scalar_type() == torch::headeronly::ScalarType::Float, "Only float32 supported");
+  STD_TORCH_CHECK(lengths.scalar_type() == torch::headeronly::ScalarType::Int, "lengths must be int32");
+  STD_TORCH_CHECK(output.scalar_type() == torch::headeronly::ScalarType::Int, "output must be int32");
+  STD_TORCH_CHECK(logits.dim() == 2, "logits must be 2D");
+  STD_TORCH_CHECK(lengths.dim() == 1 || lengths.dim() == 2,
               "lengths must be 1D or 2D");
-  TORCH_CHECK(lengths.is_contiguous(), "lengths must be contiguous");
-  TORCH_CHECK(output.dim() == 2, "output must be 2D");
+  STD_TORCH_CHECK(lengths.is_contiguous(), "lengths must be contiguous");
+  STD_TORCH_CHECK(output.dim() == 2, "output must be 2D");
 
   const int64_t num_rows = logits.size(0);
   const int64_t stride = logits.stride(0);
 
-  TORCH_CHECK(lengths.numel() == num_rows, "lengths size mismatch");
-  TORCH_CHECK(output.size(0) == num_rows && output.size(1) == k,
+  STD_TORCH_CHECK(lengths.numel() == num_rows, "lengths size mismatch");
+  STD_TORCH_CHECK(output.size(0) == num_rows && output.size(1) == k,
               "output size mismatch");
-  TORCH_CHECK(k == 512 || k == 1024 || k == 2048,
+  STD_TORCH_CHECK(k == 512 || k == 1024 || k == 2048,
               "persistent_topk supports k=512, k=1024, or k=2048, got k=", k);
-  TORCH_CHECK(logits.stride(1) == 1, "logits strides[1] must be 1");
+  STD_TORCH_CHECK(logits.stride(1) == 1, "logits strides[1] must be 1");
 
-  at::cuda::OptionalCUDAGuard const device_guard(logits.device());
+  torch::stable::accelerator::DeviceGuard const device_guard(logits.get_device_index());
 
   if (k == 512) {
     launch_persistent_topk<512>(logits, lengths, output, workspace,
@@ -265,7 +288,7 @@ void persistent_topk(const torch::Tensor& logits, const torch::Tensor& lengths,
                                  max_seq_len);
   }
 #else
-  TORCH_CHECK(false, "persistent_topk is not supported on ROCm");
+  STD_TORCH_CHECK(false, "persistent_topk is not supported on ROCm");
 #endif
 }
 
@@ -315,24 +338,26 @@ void launch_stable_topk_gathered(
 }  // namespace vllm
 
 #ifndef USE_ROCM
-void stable_topk_gathered(torch::Tensor gathered, torch::Tensor out,
+void stable_topk_gathered(torch::stable::Tensor gathered, torch::stable::Tensor out,
                           int64_t topk) {
-  const at::cuda::OptionalCUDAGuard device_guard(gathered.device());
-  TORCH_CHECK(gathered.is_cuda(), "gathered must be a CUDA tensor");
-  TORCH_CHECK(out.is_cuda(), "out must be a CUDA tensor");
-  TORCH_CHECK(gathered.dim() == 3, "gathered must be 3D");
-  TORCH_CHECK(gathered.size(2) == 2,
+  DEBUG_TRACE_PARAMS(gathered, out, topk);
+  DEBUG_DUMP_PARAMS(gathered, out, topk);
+  const torch::stable::accelerator::DeviceGuard device_guard(gathered.get_device_index());
+  STD_TORCH_CHECK(gathered.is_cuda(), "gathered must be a CUDA tensor");
+  STD_TORCH_CHECK(out.is_cuda(), "out must be a CUDA tensor");
+  STD_TORCH_CHECK(gathered.dim() == 3, "gathered must be 3D");
+  STD_TORCH_CHECK(gathered.size(2) == 2,
               "gathered last dim must be 2 (score, token_id)");
-  TORCH_CHECK(topk > 0, "topk must be positive");
-  TORCH_CHECK(gathered.scalar_type() == at::kFloat,
+  STD_TORCH_CHECK(topk > 0, "topk must be positive");
+  STD_TORCH_CHECK(gathered.scalar_type() == torch::headeronly::ScalarType::Float,
               "gathered must be float32");
-  TORCH_CHECK(out.scalar_type() == at::kInt, "out must be int32");
-  TORCH_CHECK(gathered.is_contiguous(), "gathered must be contiguous");
+  STD_TORCH_CHECK(out.scalar_type() == torch::headeronly::ScalarType::Int, "out must be int32");
+  STD_TORCH_CHECK(gathered.is_contiguous(), "gathered must be contiguous");
   const int64_t num_rows = gathered.size(0);
   const int64_t num_candidates = gathered.size(1);
-  TORCH_CHECK(out.size(0) == num_rows && out.size(1) == topk,
+  STD_TORCH_CHECK(out.size(0) == num_rows && out.size(1) == topk,
               "out size mismatch");
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = ::get_current_cuda_stream();
   // The -1 pre-fill is done inside the kernel (matching the DSL kernel's
   // init), so no host-side memset is needed.
   vllm::stable_topk_gathered::launch_stable_topk_gathered(
@@ -340,7 +365,7 @@ void stable_topk_gathered(torch::Tensor gathered, torch::Tensor out,
       static_cast<int>(num_rows), static_cast<int>(num_candidates),
       static_cast<int>(topk), stream);
   const cudaError_t err = cudaGetLastError();
-  TORCH_CHECK(err == cudaSuccess,
+  STD_TORCH_CHECK(err == cudaSuccess,
               "stable_topk_gathered failed: ", cudaGetErrorString(err));
 }
 #endif

@@ -165,27 +165,30 @@ class Triton_sglang_chunk_delta_h_runner(OpBenchmarkBase):
             cu_values,
         )
 
+    
     def define_metrics(self, state):
         element_size = torch.empty((), dtype=self.dtype).element_size()
-        gate_element_size = torch.empty(
-            (), dtype=torch.float32
-        ).element_size()
+        gate_element_size = torch.empty((), dtype=torch.float32).element_size()
+
         value_tiles = math.ceil(self.head_dim / BLOCK_V)
 
         k_elements = self.total_tokens * self.num_key_heads * self.head_dim
         token_elements = self.total_tokens * self.num_heads * self.head_dim
+
         state_elements = (
             self.logical_batch
             * self.num_heads
             * self.head_dim
             * self.head_dim
         )
+
         chunk_state_elements = (
             self.total_chunks
             * self.num_heads
             * self.head_dim
             * self.head_dim
         )
+
         gate_endpoint_elements = (
             self.total_chunks * self.num_heads * self.head_dim
         )
@@ -201,25 +204,28 @@ class Triton_sglang_chunk_delta_h_runner(OpBenchmarkBase):
             + gate_endpoint_elements * value_tiles * gate_element_size
             + state_elements * element_size
         )
+
         writes = (
             chunk_state_elements * element_size
             + token_elements * element_size
             + state_elements * element_size
         )
 
+        # Summary information
         state.add_summary("Op", self.name)
         state.add_summary("dtype", self.config.get("dtype", str(self.dtype)))
         state.add_summary(
             "Shape",
-            f"B=1,T={self.total_tokens},N={self.logical_batch},"
-            f"H={self.num_heads},Hg={self.num_key_heads},"
-            f"K=V={self.head_dim},chunks={self.total_chunks}",
+            f"(B=1 T={self.total_tokens} N={self.logical_batch} "
+            f"H={self.num_heads} Hg={self.num_key_heads} "
+            f"K=V={self.head_dim} chunks={self.total_chunks})",
         )
-        state.add_element_count(
-            self.total_tokens * self.num_heads * self.head_dim
-        )
+
+        # Performance metrics
+        state.add_element_count(token_elements)
         state.add_global_memory_reads(reads)
         state.add_global_memory_writes(writes)
+
 
     def prepare_and_get_launcher(self, dev_id: int, tc_s):
         with torch.cuda.stream(tc_s):

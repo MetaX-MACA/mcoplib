@@ -1,3 +1,4 @@
+#include "torch_utils.h"
 /*
  * Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
  *
@@ -18,9 +19,6 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-
-#include <torch/types.h>
-
 namespace vllm {
 namespace tensorrt_llm {
 
@@ -51,7 +49,7 @@ static constexpr int kElemsPerAccess = ElemsPerAccess<DType>::value;
 struct MiniMaxReduceRMSParams {
   int nranks{};
   int rank{};
-  at::ScalarType dtype{at::ScalarType::Undefined};
+  torch::headeronly::ScalarType dtype{torch::headeronly::ScalarType::Undefined};
   int size_q{};
   int hidden_dim{};
   int size_k{};

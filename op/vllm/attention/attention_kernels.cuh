@@ -17,9 +17,7 @@
  * limitations under the License.
  */
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../torch_utils.h"
 #include <algorithm>
 
 #include "attention_dtypes.h"

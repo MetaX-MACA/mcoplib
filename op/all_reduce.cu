@@ -15,7 +15,7 @@ __global__ void reduce_kernel_max_vec(T* input, T* output, int num_tokens, int h
     T row_chunk[ELTS_PER_LDG];
     AccessType* row_chunk_vec_ptr = reinterpret_cast<AccessType*>(&row_chunk);
     const AccessType* vec_thread_read_ptr = reinterpret_cast<const AccessType*>(thread_read_ptr);
-    T val = __float2bfloat16(-9999.f);
+    T val = __float2bfloat16(-INFINITY);
 
 #pragma unroll
     for (int ii = threadIdx.x; ii < num_vec; ii += blockDim.x)
@@ -106,6 +106,8 @@ void launch_all_reduce_max_kernel(T* input, T* output, int num_tokens, int hidde
     if ((hidden_size & (ELTS_PER_LDG - 1)) == 0) {
         const int num_vec = (hidden_size + ELTS_PER_LDG - 1) / ELTS_PER_LDG;
         int block_dim = min(MAX_DIM, num_vec);
+        // BlockReduceMax/Sum use a full-warp shuffle mask; keep every warp full.
+        block_dim = ((block_dim + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
         reduce_kernel_max_vec<T, ELTS_PER_LDG><<<grid_dim, block_dim, 0, stream>>>(input, output, num_tokens, hidden_size, num_vec);
         return;
     }
@@ -124,6 +126,8 @@ void launch_all_reduce_sum_kernel(T* input, T* output, int num_tokens, int hidde
     if ((hidden_size & (ELTS_PER_LDG - 1)) == 0) {
         const int num_vec = (hidden_size + ELTS_PER_LDG - 1) / ELTS_PER_LDG;
         int block_dim = min(MAX_DIM, num_vec);
+        // BlockReduceMax/Sum use a full-warp shuffle mask; keep every warp full.
+        block_dim = ((block_dim + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
         reduce_kernel_sum_vec<T, ELTS_PER_LDG><<<grid_dim, block_dim, 0, stream>>>(input, output, num_tokens, hidden_size, num_vec);
         return;
     }
@@ -136,6 +140,7 @@ void all_reduce_max(at::Tensor input,
                 at::Tensor output)               // [num_tokens, hidden_size]
 {
     DEBUG_TRACE_PARAMS(input, output);
+    DEBUG_DUMP_PARAMS(input, output);
     const int hidden_size = input.size(-1);
     const int num_tokens = input.numel() / hidden_size;
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -145,16 +150,14 @@ void all_reduce_max(at::Tensor input,
     }else {
         TORCH_CHECK(false, "Only bfloat16 are supported");
     }
-    if (::mcop::debug::should_dump(__FUNCTION__)) {
-        cudaDeviceSynchronize();
-    }
-    DEBUG_DUMP_PARAMS(input, output);
+    
 }
 
 void all_reduce_sum(at::Tensor input,
                 at::Tensor output)               // [num_tokens, hidden_size]
 {
     DEBUG_TRACE_PARAMS(input, output);
+    DEBUG_DUMP_PARAMS(input, output);
     const int hidden_size = input.size(-1);
     const int num_tokens = input.numel() / hidden_size;
     const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
@@ -163,9 +166,5 @@ void all_reduce_sum(at::Tensor input,
         launch_all_reduce_sum_kernel<bfloat16>(reinterpret_cast<bfloat16*>(input.data_ptr<at::BFloat16>()), reinterpret_cast<bfloat16*>(output.data_ptr<at::BFloat16>()), num_tokens, hidden_size, stream);
     }else {
         TORCH_CHECK(false, "Only bfloat16 are supported");
-    }
-    if (::mcop::debug::should_dump(__FUNCTION__)) {
-        cudaDeviceSynchronize();
-    }
-    DEBUG_DUMP_PARAMS(input, output);
+    }  
 }

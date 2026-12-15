@@ -1,3 +1,5 @@
+#include <torch/headeronly/util/Float8_e4m3fn.h>
+#include <torch/headeronly/util/Float8_e4m3fnuz.h>
 #pragma once
 
 /**
@@ -14,7 +16,9 @@ namespace vllm {
 //  (with int8_quant_kernels.cu)
 static __device__ __forceinline__ int8_t float_to_int8_rn(float const x) {
   // MACA path
-  uint32_t dst;
+  // signed: a uint32_t here turns every value <= 127 into -128 and every
+  // negative value into 127 through the unsigned comparisons below
+  int32_t dst;
   dst = (int32_t)(x > 0 ? x + 0.5 : x - 0.5);
   dst = (char)(dst > 127 ? 127 : (dst < -128 ? -128 : dst));
   return reinterpret_cast<const int8_t&>(dst);
@@ -47,8 +51,8 @@ struct ScaledQuant<
 template <typename quant_type_t, bool is_scale_inverted>
 struct ScaledQuant<quant_type_t, is_scale_inverted,
                    typename std::enable_if_t<
-                       std::is_same_v<quant_type_t, c10::Float8_e4m3fn> ||
-                       std::is_same_v<quant_type_t, c10::Float8_e4m3fnuz>>> {
+                       std::is_same_v<quant_type_t, torch::headeronly::Float8_e4m3fn> ||
+                       std::is_same_v<quant_type_t, torch::headeronly::Float8_e4m3fnuz>>> {
   static __device__ __forceinline__ quant_type_t quant_fn(float const x,
                                                           float const scale) {
     if constexpr (is_scale_inverted) {

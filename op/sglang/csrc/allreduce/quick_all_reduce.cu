@@ -3,6 +3,9 @@
 #include <c10/cuda/CUDAStream.h>
 #include <torch/all.h>
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 #ifdef USE_ROCM
 
 #include "quick_all_reduce.h"
@@ -18,6 +21,8 @@ quickreduce::fptr_t init_custom_qr(int64_t rank, int64_t world_size, std::option
 }
 
 void qr_destroy(quickreduce::fptr_t _fa) {
+  DEBUG_TRACE_PARAMS(_fa);
+  DEBUG_DUMP_PARAMS(_fa);
   if (_fa) {
     auto fa = reinterpret_cast<quickreduce::DeviceComms*>(_fa);
     fa->destroy();
@@ -26,6 +31,8 @@ void qr_destroy(quickreduce::fptr_t _fa) {
 }
 
 torch::Tensor qr_get_handle(quickreduce::fptr_t _fa) {
+  DEBUG_TRACE_PARAMS(_fa);
+  DEBUG_DUMP_PARAMS(_fa);
   auto fa = reinterpret_cast<quickreduce::DeviceComms*>(_fa);
   hipIpcMemHandle_t handle = fa->get_handle();
   auto options = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU);
@@ -35,6 +42,8 @@ torch::Tensor qr_get_handle(quickreduce::fptr_t _fa) {
 }
 
 void qr_open_handles(quickreduce::fptr_t _fa, const std::vector<torch::Tensor>& handles) {
+  DEBUG_TRACE_PARAMS(_fa, handles);
+  DEBUG_DUMP_PARAMS(_fa, handles);
   auto fa = reinterpret_cast<quickreduce::DeviceComms*>(_fa);
   std::vector<hipIpcMemHandle_t> ipc_handles;
   ipc_handles.reserve(handles.size());
@@ -49,6 +58,8 @@ void qr_open_handles(quickreduce::fptr_t _fa, const std::vector<torch::Tensor>& 
 
 void qr_all_reduce(
     quickreduce::fptr_t _fa, torch::Tensor& inp, torch::Tensor& out, int64_t quant_level, bool cast_bf2half) {
+  DEBUG_TRACE_PARAMS(_fa, inp, out, quant_level, cast_bf2half);
+  DEBUG_DUMP_PARAMS(_fa, inp, out, quant_level, cast_bf2half);
   auto fa = reinterpret_cast<quickreduce::DeviceComms*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = at::cuda::getCurrentHIPStreamMasqueradingAsCUDA();

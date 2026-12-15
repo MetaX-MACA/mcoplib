@@ -1,5 +1,7 @@
-#include <ATen/cuda/CUDAContext.h>
-#include <torch/all.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/headeronly/util/Exception.h>
+#include "torch_utils.h"
 
 #include <cmath>
 
@@ -8,6 +10,8 @@
 
 #include <cub/cub.cuh>
 #include <cub/util_type.cuh>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 static inline __device__ int8_t float_to_int8_rn(float x) {
   // CUDA path
@@ -30,6 +34,16 @@ static inline __device__ int32_t float_to_int32_rn(float x) {
   x = min(x, i32_max_f);
   x = max(x, i32_min_f);
   return __float2int_rn(x);
+}
+
+static inline __device__ int8_t int64_to_int8(int64_t x) {
+  // `float_to_int32_rn(v) + azp` must be evaluated in 64-bit: the int32 sum
+  // wraps for values at the int32 boundary (e.g. -2147483648 - 3 -> +127).
+  static constexpr auto i8_min =
+      static_cast<int64_t>(std::numeric_limits<int8_t>::min());
+  static constexpr auto i8_max =
+      static_cast<int64_t>(std::numeric_limits<int8_t>::max());
+  return static_cast<int8_t>(std::clamp(x, i8_min, i8_max));
 }
 
 static inline __device__ int8_t int32_to_int8(int32_t x) {
@@ -85,7 +99,8 @@ __global__ void static_scaled_int8_azp_quant_kernel(
       row_in, row_out, hidden_size, tid, stride,
       [=] __device__(int8_t& dst, const scalar_t& src) {
         const auto v = static_cast<float>(src) * inv_s;
-        dst = int32_to_int8(float_to_int32_rn(v) + azp);
+        dst = int64_to_int8(static_cast<int64_t>(float_to_int32_rn(v)) +
+                            static_cast<int64_t>(azp));
       });
 }
 
@@ -591,71 +606,76 @@ __global__ void dynamic_scaled_int8_azp_quant_kernel(
       row_in, row_out, hidden_size, tid, stride,
       [=] __device__(int8_t& dst, const scalar_t& src) {
         const auto v = static_cast<float>(src) * inv_s;
-        dst = int32_to_int8(float_to_int32_rn(v) + azp);
+        dst = int64_to_int8(static_cast<int64_t>(float_to_int32_rn(v)) +
+                            static_cast<int64_t>(azp));
       });
 }
 
 }  // namespace vllm
 
-void static_scaled_int8_quant(torch::Tensor& out,          // [..., hidden_size]
-                              torch::Tensor const& input,  // [..., hidden_size]
-                              torch::Tensor const& scale,
-                              std::optional<torch::Tensor> const& azp) {
-  TORCH_CHECK(input.is_contiguous());
-  TORCH_CHECK(out.is_contiguous());
-  TORCH_CHECK(scale.numel() == 1);
-  TORCH_CHECK(!azp || azp->numel() == 1);
+void static_scaled_int8_quant(torch::stable::Tensor& out,          // [..., hidden_size]
+                              torch::stable::Tensor const& input,  // [..., hidden_size]
+                              torch::stable::Tensor const& scale,
+                              std::optional<torch::stable::Tensor> const& azp) {
+  DEBUG_TRACE_PARAMS(out, input, scale, azp);
+  DEBUG_DUMP_PARAMS(out, input, scale, azp);
+  STD_TORCH_CHECK(input.is_contiguous());
+  STD_TORCH_CHECK(out.is_contiguous());
+  STD_TORCH_CHECK(scale.numel() == 1);
+  STD_TORCH_CHECK(!azp || azp->numel() == 1);
 
   int const hidden_size = input.size(-1);
   int const num_tokens = input.numel() / hidden_size;
   dim3 const grid(num_tokens);
   dim3 const block(std::min(hidden_size, 256));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = ::get_current_cuda_stream();
   VLLM_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "static_scaled_int8_quant_kernel", [&] {
         if (!azp) {
           vllm::static_scaled_int8_quant_kernel<scalar_t, float>
               <<<grid, block, 0, stream>>>(
-                  input.data_ptr<scalar_t>(), out.data_ptr<int8_t>(),
-                  scale.data_ptr<float>(), hidden_size);
+                  input.mutable_data_ptr<scalar_t>(), out.mutable_data_ptr<int8_t>(),
+                  scale.mutable_data_ptr<float>(), hidden_size);
         } else {
           vllm::static_scaled_int8_azp_quant_kernel<scalar_t, float, int32_t>
               <<<grid, block, 0, stream>>>(
-                  input.data_ptr<scalar_t>(), out.data_ptr<int8_t>(),
-                  scale.data_ptr<float>(), azp->data_ptr<int32_t>(),
+                  input.mutable_data_ptr<scalar_t>(), out.mutable_data_ptr<int8_t>(),
+                  scale.mutable_data_ptr<float>(), azp->mutable_data_ptr<int32_t>(),
                   hidden_size);
         }
       });
 }
 
 void dynamic_scaled_int8_quant(
-    torch::Tensor& out,          // [..., hidden_size]
-    torch::Tensor const& input,  // [..., hidden_size]
-    torch::Tensor& scales, std::optional<torch::Tensor> const& azp) {
-  TORCH_CHECK(input.is_contiguous());
-  TORCH_CHECK(out.is_contiguous());
-  TORCH_CHECK(scales.is_contiguous());
-  TORCH_CHECK(!azp || azp->is_contiguous());
+    torch::stable::Tensor& out,          // [..., hidden_size]
+    torch::stable::Tensor const& input,  // [..., hidden_size]
+    torch::stable::Tensor& scales, std::optional<torch::stable::Tensor> const& azp) {
+  DEBUG_TRACE_PARAMS(out, input, scales, azp);
+  DEBUG_DUMP_PARAMS(out, input, scales, azp);
+  STD_TORCH_CHECK(input.is_contiguous());
+  STD_TORCH_CHECK(out.is_contiguous());
+  STD_TORCH_CHECK(scales.is_contiguous());
+  STD_TORCH_CHECK(!azp || azp->is_contiguous());
 
   int const hidden_size = input.size(-1);
   int64_t const num_tokens = input.numel() / hidden_size;
   dim3 const grid(num_tokens);
   dim3 const block(std::min(hidden_size, 256));
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = ::get_current_cuda_stream();
   VLLM_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "dynamic_scaled_int8_quant_kernel", [&] {
         if (!azp) {
           int n = 16 / sizeof(scalar_t);
           if (hidden_size <= 4096 && ((hidden_size & (n - 1)) == 0) && n == 8) {
             if(hidden_size > 256*n) {
-              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 512, false><<<grid, 512, 0, stream>>>(input.data_ptr<scalar_t>(),out.data_ptr<int8_t>(),scales.data_ptr<float>(),hidden_size, num_tokens);
+              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 512, false><<<grid, 512, 0, stream>>>(input.mutable_data_ptr<scalar_t>(),out.mutable_data_ptr<int8_t>(),scales.mutable_data_ptr<float>(),hidden_size, num_tokens);
             } else if(hidden_size > 128*n) {
-              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 256, false><<<grid, 256, 0, stream>>>(input.data_ptr<scalar_t>(),out.data_ptr<int8_t>(),scales.data_ptr<float>(),hidden_size, num_tokens);
+              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 256, false><<<grid, 256, 0, stream>>>(input.mutable_data_ptr<scalar_t>(),out.mutable_data_ptr<int8_t>(),scales.mutable_data_ptr<float>(),hidden_size, num_tokens);
             } else if(hidden_size > 64 * n) {
-              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 128, false><<<grid, 128, 0, stream>>>(input.data_ptr<scalar_t>(),out.data_ptr<int8_t>(),scales.data_ptr<float>(),hidden_size, num_tokens);
+              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 128, false><<<grid, 128, 0, stream>>>(input.mutable_data_ptr<scalar_t>(),out.mutable_data_ptr<int8_t>(),scales.mutable_data_ptr<float>(),hidden_size, num_tokens);
             } else {
-              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 64, false><<<grid, 64, 0, stream>>>(input.data_ptr<scalar_t>(),out.data_ptr<int8_t>(),scales.data_ptr<float>(),hidden_size, num_tokens);
+              vllm::dynamic_scaled_int8_quant_kernel_sreg_opt<scalar_t, float, float4, float2, 64, false><<<grid, 64, 0, stream>>>(input.mutable_data_ptr<scalar_t>(),out.mutable_data_ptr<int8_t>(),scales.mutable_data_ptr<float>(),hidden_size, num_tokens);
             }
           } else if (hidden_size > 4096 && hidden_size <= 8192 &&
                      ((hidden_size & (2 * n - 1)) == 0) && n == 8) {
@@ -664,8 +684,8 @@ void dynamic_scaled_int8_quant(
             vllm::dynamic_scaled_int8_quant_kernel_reg_opt<scalar_t, float,
                                                            float4, float4, false>
                 <<<gridsize, blocksize, 0, stream>>>(
-                    input.data_ptr<scalar_t>(), out.data_ptr<int8_t>(),
-                    scales.data_ptr<float>(), hidden_size, blocksize, num_tokens);
+                    input.mutable_data_ptr<scalar_t>(), out.mutable_data_ptr<int8_t>(),
+                    scales.mutable_data_ptr<float>(), hidden_size, blocksize, num_tokens);
           } else if (hidden_size <= 8064 && (hidden_size & (n - 1)) == 0 &&
                      n == 8) {
             int64_t gridsize = num_tokens;
@@ -673,27 +693,27 @@ void dynamic_scaled_int8_quant(
             vllm::dynamic_scaled_int8_quant_kernel_sm_opt<scalar_t, float,
                                                           float4, float2>
                 <<<gridsize, blocksize, 0, stream>>>(
-                    input.data_ptr<scalar_t>(), out.data_ptr<int8_t>(),
-                    scales.data_ptr<float>(), hidden_size, blocksize);
+                    input.mutable_data_ptr<scalar_t>(), out.mutable_data_ptr<int8_t>(),
+                    scales.mutable_data_ptr<float>(), hidden_size, blocksize);
           } else if (hidden_size > 8064 &&
                      ((hidden_size & (n - 1)) == 0 && n == 8)) {
             int blocksize = 1024;
             vllm::dynamic_scaled_int8_quant_kernel_opt<scalar_t, float, float4,
                                                        float2>
                 <<<grid, blocksize, 0, stream>>>(
-                    input.data_ptr<scalar_t>(), out.data_ptr<int8_t>(),
-                    scales.data_ptr<float>(), hidden_size, blocksize);
+                    input.mutable_data_ptr<scalar_t>(), out.mutable_data_ptr<int8_t>(),
+                    scales.mutable_data_ptr<float>(), hidden_size, blocksize);
           } else {
             vllm::dynamic_scaled_int8_quant_kernel<scalar_t, float>
                 <<<grid, block, 0, stream>>>(
-                    input.data_ptr<scalar_t>(), out.data_ptr<int8_t>(),
-                    scales.data_ptr<float>(), hidden_size);
+                    input.mutable_data_ptr<scalar_t>(), out.mutable_data_ptr<int8_t>(),
+                    scales.mutable_data_ptr<float>(), hidden_size);
           }
         } else {
           vllm::dynamic_scaled_int8_azp_quant_kernel<scalar_t, float, int32_t>
               <<<grid, block, 0, stream>>>(
-                  input.data_ptr<scalar_t>(), out.data_ptr<int8_t>(),
-                  scales.data_ptr<float>(), azp->data_ptr<int32_t>(),
+                  input.mutable_data_ptr<scalar_t>(), out.mutable_data_ptr<int8_t>(),
+                  scales.mutable_data_ptr<float>(), azp->mutable_data_ptr<int32_t>(),
                   hidden_size);
         }
       });

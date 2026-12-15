@@ -1,312 +1,756 @@
 """
 Copyright (c) 2025 by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights Reserved.
+
+Strict fused_moe_gate_opt contract tests. Run with unittest or pytest on MACA.
+References run on CPU from the actual quantized inputs; benchmarks alone repeat
+launches (10 warmups, 100 consecutive timed calls). No benchmark dependency.
 """
 
+import importlib
 import os
 import sys
-import random
-import torch
 import unittest
-from typing import Callable, NamedTuple, Optional
+from typing import NamedTuple, Optional
+
+import torch
+
 current_dir = os.path.dirname(os.path.abspath(__file__))
 project_dir = os.path.dirname(current_dir)
-sys.path.append(project_dir)
-#from mcoplib import op as ops
-import mcoplib.sgl_kernel
-from measure_cuda import measure_cuda
+if project_dir not in sys.path:
+    sys.path.insert(0, project_dir)
 
-def set_seed(seed=42):
-    # Python
-    random.seed(seed)
-    # PyTorch CPU
-    torch.manual_seed(seed)
+DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+DTYPE_NAMES = {torch.float32: "fp32", torch.float16: "fp16", torch.bfloat16: "bf16"}
+RTOL, ATOL = 3e-6, 2e-7
+GUARD = 32
+WEIGHT_CANARY, ID_CANARY = 12345.25, -314159
 
-    # PyTorch CUDA
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)   # 多GPU
 
-def cosine_similarity(a, b):
-    """
-    计算两个tensor的余弦相似度
+class GateCase(NamedTuple):
+    batch: int
+    experts: int
+    topk: int = 8
+    groups: int = 1
+    top_groups: int = 1
+    shared: Optional[int] = 0
+    renormalize: bool = True
+    dtype: torch.dtype = torch.float32
+    scale: Optional[float] = 2.5
+    pattern: str = "random"
 
-    Args:
-        a: tensor, 任意形状
-        b: tensor, 必须与a形状相同
+    @property
+    def output_topk(self):
+        # E192/E204 shared1: runtime topk counts routed experts; append shared.
+        append_shared = (self.shared == 1 and self.experts in (192, 204, 224)
+                         and self.groups == 1 and self.top_groups == 1)
+        return self.topk + int(append_shared)
 
-    Returns:
-        float: 余弦相似度，范围[-1, 1]
-                - 1.0 表示完全相同
-                - 0.0 表示正交
-                - -1.0 表示完全相反
-                越接近1表示越相似
-    """
-    # 展平为一维向量
-    a_flat = a.flatten().float()
-    b_flat = b.flatten().float()
 
-    # 计算余弦相似度: cos(θ) = (a·b) / (||a|| * ||b||)
-    dot_product = torch.sum(a_flat * b_flat)
-    norm_a = torch.norm(a_flat)
-    norm_b = torch.norm(b_flat)
+def _stable_descending(values):
+    # Columns start in increasing expert/group order, so stable ties prefer the
+    # lower index. Never use topk's unspecified tie ordering in the reference.
+    return torch.argsort(values, dim=-1, descending=True, stable=True)
 
-    # 避免除零错误
-    norm_a = norm_a if norm_a.item() > 1e-8 else torch.tensor(1.0, device=a.device)
-    norm_b = norm_b if norm_b.item() > 1e-8 else torch.tensor(1.0, device=a.device)
 
-    cosine_sim = dot_product / (norm_a * norm_b)
-    return cosine_sim.item()
+def _cpu_scores(gating_output, correction_bias):
+    logits = gating_output.detach().to(device="cpu", dtype=torch.float32)
+    bias = correction_bias.detach().to(device="cpu", dtype=torch.float32)
+    scores = logits.sigmoid()
+    return scores, scores + bias.unsqueeze(0)
 
-def verify_accuracy(output_weights,  ref_weights, tolerance=0.001, test_name=""):
-    """
-    验证输出精度
 
-    Args:
-        output_weights: 算子输出的权重
-        output_indices: 算子输出的专家索引
-        ref_weights: 参考实现的权重
-        ref_indices: 参考实现的专家索引
-        tolerance: 容差（余弦相似度与1.0的最大差距）
-        test_name: 测试名称
-    """
-    # 1. 计算余弦相似度
-    weight_similarity = cosine_similarity(output_weights, ref_weights)
-    similarity_diff = abs(1.0 - weight_similarity)
-
-    print(f"  {test_name} - Weight Cosine Similarity: {weight_similarity:.10f}")
-    print(f"  {test_name} - Difference from perfect (1.0): {similarity_diff:.10f}")
-
-    # 2. 验证余弦相似度
-    if similarity_diff >= tolerance:
-        raise AssertionError(
-            f"{test_name} - Accuracy check failed!\n"
-            f"  Cosine similarity = {weight_similarity:.10f}\n"
-            f"  Difference from 1.0 = {similarity_diff:.10f} >= {tolerance}\n"
-            f"  This indicates the outputs do not match the reference implementation."
-        )
+def _weights_for_ids(scores, routed_ids, shared, renormalize, scale):
+    routed_weights = scores.gather(1, routed_ids.to(torch.int64))
+    if shared:
+        # Scale applies only to the final shared slot. The denominator excludes
+        # that slot. In particular, zero/zero deliberately stays IEEE NaN.
+        shared_weight = routed_weights.sum(dim=1, keepdim=True) / (1.0 if scale is None else scale)
+        weights = torch.cat((routed_weights, shared_weight), dim=1)
     else:
-        print(f"  ✅ {test_name} - Accuracy verification passed!")
+        weights = routed_weights
+    if renormalize:
+        weights = weights / routed_weights.sum(dim=1, keepdim=True)
+    return weights.to(torch.float32)
+
 
 def biased_grouped_topk(
-    hidden_states: torch.Tensor,
-    gating_output: torch.Tensor,
-    correction_bias: torch.Tensor,
-    topk: int,
-    renormalize: bool,
-    num_expert_group: int = 0,
-    topk_group: int = 0,
-    num_fused_shared_experts: int = 0,
-    routed_scaling_factor: Optional[float] = None,
+    hidden_states,
+    gating_output,
+    correction_bias,
+    topk,
+    renormalize,
+    num_expert_group=1,
+    topk_group=1,
+    num_fused_shared_experts=0,
+    routed_scaling_factor=None,
 ):
-    assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
+    """Independent CPU FP32 reference; shared IDs use E as a placeholder.
 
-    # Reference is the model-correct FP32 routing: sglang's upstream single-group
-    # topk kernel consumes FP32 scores/bias, and GLM/ceval quality is defined by
-    # FP32 gating. Compute the whole gate (sigmoid + bias + top-k selection) in
-    # FP32 here regardless of the input dtype, so this reference is the ground
-    # truth the bf16 kernel is compared against. (Previously this reference ran in
-    # the input dtype, i.e. bf16, which masked the kernel's bf16 selection bug.)
-    gating_output = gating_output.float()
-    correction_bias = correction_bias.float()
+    A shared2 ID is random and is checked by range, never against this placeholder.
+    Sigmoid and bias arithmetic occur after converting the actual input tensors
+    to FP32, rather than comparing against unquantized source data.
+    """
+    assert hidden_states.shape[0] == gating_output.shape[0]
+    scores, choice = _cpu_scores(gating_output, correction_bias)
+    batch, experts = scores.shape
+    grouped = choice.reshape(batch, num_expert_group, experts // num_expert_group)
+    group_order = _stable_descending(grouped)
+    group_scores = grouped.gather(-1, group_order[..., :2]).sum(dim=-1)
+    chosen_groups = _stable_descending(group_scores)[:, :topk_group]
+    mask = torch.zeros((batch, num_expert_group), dtype=torch.bool)
+    mask.scatter_(1, chosen_groups, True)
+    expert_mask = mask.unsqueeze(-1).expand_as(grouped).reshape(batch, experts)
+    eligible = choice.masked_fill(~expert_mask, -float("inf"))
+    # Sort eligible experts before masked experts even when a real key is -inf.
+    # The second stable sort preserves the key/ID order within eligible experts.
+    order = _stable_descending(eligible)
+    eligible_order = torch.argsort(
+        expert_mask.gather(1, order).to(torch.int32), dim=1, descending=True, stable=True
+    )
+    order = order.gather(1, eligible_order)
+    shared = num_fused_shared_experts or 0
+    append_shared = (shared == 1 and experts in (192, 204, 224)
+                     and num_expert_group == 1 and topk_group == 1)
+    routed_count = topk if append_shared else topk - int(shared > 0)
+    routed_ids = order[:, :routed_count]
+    weights = _weights_for_ids(scores, routed_ids, shared, renormalize, routed_scaling_factor)
+    ids = routed_ids
+    if shared:
+        ids = torch.cat((ids, torch.full((batch, 1), experts, dtype=torch.int64)), dim=1)
+    return weights, ids.to(torch.int32)
 
-    scores = gating_output.sigmoid()
-    num_token = scores.shape[0]
-    num_experts = scores.shape[1]
-    scores_for_choice = scores.view(num_token, -1) + correction_bias.unsqueeze(0)
-    group_scores = (
-        scores_for_choice.view(num_token, num_expert_group, -1)
-        .topk(2, dim=-1)[0]
-        .sum(dim=-1)
-    )  # [n, n_group]
-    group_idx = torch.topk(group_scores, k=topk_group, dim=-1, sorted=False)[
-        1
-    ]  # [n, top_k_group]
-    group_mask = torch.zeros_like(group_scores)  # [n, n_group]
-    group_mask.scatter_(1, group_idx, 1)  # [n, n_group]
-    score_mask = (
-        group_mask.unsqueeze(-1)
-        .expand(num_token, num_expert_group, scores.shape[-1] // num_expert_group)
-        .reshape(num_token, -1)
-    )  # [n, e]
-    tmp_scores = scores_for_choice.masked_fill(
-        ~score_mask.bool(), float("-inf")
-    )  # [n, e]
-    _, topk_ids = torch.topk(tmp_scores, k=topk, dim=-1, sorted=(True if num_fused_shared_experts >0 else False)) #in sglang, sorted=num_fused_shared_experts > 0
-    topk_weights = scores.gather(1, topk_ids)
 
-    if num_fused_shared_experts:
-        topk_ids[:, -1] = torch.randint(
-            low=num_experts,
-            high=num_experts + num_fused_shared_experts,
-            size=(topk_ids.size(0),),
-            dtype=topk_ids.dtype,
-            device=topk_ids.device,
-        )
-        topk_weights[:, -1] = topk_weights[:, :-1].sum(dim=-1) / routed_scaling_factor
-
-    if renormalize:
-        topk_weights_sum = (
-            topk_weights.sum(dim=-1, keepdim=True)
-            if num_fused_shared_experts == 0
-            else topk_weights[:, :-1].sum(dim=-1, keepdim=True)
-        )
-        topk_weights = topk_weights / topk_weights_sum
-
-    topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
-
-    return topk_weights, topk_ids
-
-def moe_gate_func(q_len, num_experts, topk, num_expert_group, top_k_group, renormalize=True, num_shared_experts=1, test_dtype=torch.bfloat16, scale_factor=1.0, test_name="", near_tie=False):
-    print(f"moe_gate_func test_function_name:{test_name} test_dtype:{test_dtype} q_len:{q_len} num_experts:{num_experts} topk:{topk} near_tie:{near_tie}")
-    set_seed(42)
-    if near_tie:
-        # Adversarial GLM-style input: make sigmoid(logit)+bias cluster tightly
-        # around the top-k boundary so that the difference between the k-th and
-        # (k+1)-th expert is smaller than the bf16 ULP at that magnitude
-        # (~2**-8 ≈ 0.004 near 0.7). An FP32 gate resolves the ordering; a bf16
-        # gate rounds neighbours to the same/incorrectly-ordered value and flips
-        # the expert selection — exactly the GLM5.2/ceval failure mode.
-        base = torch.full((q_len, num_experts), 0.85, dtype=torch.float32)
-        # tiny per-expert perturbations well below the bf16 step near 0.7
-        jitter = (torch.arange(num_experts, dtype=torch.float32) - num_experts / 2) * 1e-3
-        gating_output = (base + jitter.unsqueeze(0)).to(test_dtype).cuda()
-        correction_bias = (torch.arange(num_experts, dtype=torch.float32) * 1e-3).to(test_dtype).cuda()
+def _make_inputs(case, device="cuda", seed=42):
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    batch, experts = case.batch, case.experts
+    axis = torch.arange(experts, dtype=torch.float32)
+    if case.pattern == "random":
+        logits = torch.randn(batch, experts, generator=generator) * 2.0
+        bias = torch.rand(experts, generator=generator) * 0.5 - 0.25
+    elif case.pattern == "near_tie":
+        # The bias perturbation survives input quantization but is much smaller
+        # than a bf16 sigmoid ULP. This detects sigmoid/bias done in input dtype.
+        logits = (0.85 + (axis - experts / 2) * 1e-3).repeat(batch, 1)
+        bias = axis * 1e-3
+    elif case.pattern == "exact_tie":
+        logits, bias = torch.zeros(batch, experts), torch.zeros(experts)
+    elif case.pattern == "group_tie":
+        # All groups have identical top-two sums, with nonconstant expert keys.
+        logits = torch.zeros(batch, experts)
+        bias = (axis % (experts // case.groups)) * 0.03125
+    elif case.pattern == "bias_dominates":
+        logits = torch.linspace(-3.0, 3.0, experts).repeat(batch, 1)
+        bias = torch.linspace(4.0, -4.0, experts)
+    elif case.pattern == "padding":
+        # Every real key is negative: zero-valued padding must never win.
+        logits = torch.full((batch, experts), -20.0)
+        bias = torch.full((experts,), -1.0)
+    elif case.pattern == "huge":
+        logits = torch.where(axis.to(torch.int64) % 2 == 0, 10000.0, -10000.0).repeat(batch, 1)
+        bias = torch.zeros(experts)
+    elif case.pattern == "zero_sum":
+        logits, bias = torch.full((batch, experts), -10000.0), torch.zeros(experts)
+    elif case.pattern == "inf_logits":
+        logits = torch.where(axis.to(torch.int64) % 2 == 0, float("inf"), -float("inf")).repeat(batch, 1)
+        bias = torch.zeros(experts)
+    elif case.pattern in ("inf_bias", "neginf_bias"):
+        logits = torch.linspace(-2.0, 2.0, experts).repeat(batch, 1)
+        bias = torch.full((experts,), float("inf") if case.pattern == "inf_bias" else -float("inf"))
+    elif case.pattern in ("nan_logits", "nan_bias"):
+        logits = torch.linspace(-2.0, 2.0, experts).repeat(batch, 1)
+        bias = torch.zeros(experts)
+        if case.pattern == "nan_logits":
+            logits[:, ::7] = float("nan")
+        else:
+            bias[::7] = float("nan")
     else:
-        gating_output = torch.rand(q_len, num_experts, dtype=test_dtype).cuda()
-        correction_bias = torch.rand(num_experts, dtype=test_dtype).cuda()
-    out_routing_weights = torch.zeros(q_len, topk, dtype=torch.float).cuda()
-    out_selected_experts = torch.zeros(q_len, topk, dtype=torch.int32).cuda()
-    device = 0
-    torch.cuda.set_device(device)
-    golden_routing_weights, golden_selected_experts = biased_grouped_topk(gating_output, gating_output, correction_bias, topk, renormalize, num_expert_group, top_k_group, num_shared_experts, scale_factor)
-
-    def kernel():
-        torch.ops.sgl_kernel.fused_moe_gate_opt(gating_output, correction_bias, out_routing_weights, out_selected_experts, topk, renormalize, num_expert_group, top_k_group, num_shared_experts, scale_factor)
-        #torch.ops.sgl_kernel.fused_moe_gate_opt(gating_output, correction_bias, out_routing_weights, out_selected_experts, topk, renormalize, num_expert_group, top_k_group, num_shared_experts, scale_factor)
-    stats = measure_cuda(kernel, iters=200, warmup=20, device=device)
-    print("PyTorch matmul stats (microseconds):")
-    print(f"mean={stats['mean_us']:.3f}µs median={stats['median_us']:.3f}µs min={stats['min_us']:.3f}µs stdev={stats['stdev_us']:.3f}µs")
-    routing_weights = out_routing_weights
-    selected_experts = out_selected_experts
-    sorted_golden_routing = torch.sort(golden_routing_weights, dim=1).values  # 按行排序
-    sorted_routing = torch.sort(routing_weights, dim=1).values
-    verify_accuracy(sorted_golden_routing, sorted_routing, 0.0001, test_name)
-    sorted_golden_experts = torch.sort(golden_selected_experts, dim=1).values  # 按行排序
-    sorted_selected_experts = torch.sort(selected_experts, dim=1).values
-    #print(f"sorted_golden_experts:{sorted_golden_experts} \n \t sorted_selected_experts:{sorted_selected_experts}")
-    assert torch.equal(sorted_golden_experts, sorted_selected_experts)
+        raise ValueError(case.pattern)
+    return logits.to(device=device, dtype=case.dtype), bias.to(device=device, dtype=case.dtype)
 
 
+def _allocate_outputs(case, device="cuda"):
+    size = case.batch * case.output_topk
+    weight_storage = torch.full((size + 2 * GUARD,), WEIGHT_CANARY, dtype=torch.float32, device=device)
+    id_storage = torch.full((size + 2 * GUARD,), ID_CANARY, dtype=torch.int32, device=device)
+    weights = weight_storage[GUARD:GUARD + size].view(case.batch, case.output_topk)
+    ids = id_storage[GUARD:GUARD + size].view(case.batch, case.output_topk)
+    weights.fill_(float("nan"))
+    ids.fill_(-1)
+    return weights, ids, weight_storage, id_storage
+
+
+def _launch(case, logits, bias, weights, ids):
+    return torch.ops.sgl_kernel.fused_moe_gate_opt(
+        logits, bias, weights, ids, case.topk, case.renormalize,
+        case.groups, case.top_groups, case.shared, case.scale,
+    )
+
+
+class TestGateReference(unittest.TestCase):
+    """Small hand-computed checks keep the reference itself accountable."""
+
+    def test_stable_group_top_two_sum(self):
+        logits = torch.zeros(1, 8)
+        # Group 0 wins by max (9.5), group 1 wins by top-two sum (11 > 10).
+        bias = torch.tensor([9., 0., 0., 0., 5., 5., 0., 0.])
+        weights, ids = biased_grouped_topk(logits, logits, bias, 2, False, 2, 1)
+        self.assertEqual(ids.tolist(), [[4, 5]])
+        self.assertEqual(weights.tolist(), [[0.5, 0.5]])
+
+    def test_exact_group_and_expert_ties(self):
+        logits, bias = torch.zeros(1, 8), torch.zeros(8)
+        weights, ids = biased_grouped_topk(logits, logits, bias, 2, True, 2, 1)
+        self.assertEqual(ids.tolist(), [[0, 1]])
+        self.assertEqual(weights.tolist(), [[0.5, 0.5]])
+
+    def test_shared_scaling_and_zero_sum(self):
+        logits, bias = torch.zeros(1, 8), torch.zeros(8)
+        for renormalize, expected in (
+            (False, [[0.5, 0.5, 0.5, 0.375]]),
+            (True, [[1.0 / 3, 1.0 / 3, 1.0 / 3, 0.25]]),
+        ):
+            weights, ids = biased_grouped_topk(logits, logits, bias, 4, renormalize, 1, 1, 2, 4.0)
+            self.assertEqual(ids.tolist(), [[0, 1, 2, 8]])
+            torch.testing.assert_close(weights, torch.tensor(expected), rtol=0, atol=0)
+        logits.fill_(-10000)
+        weights, _ = biased_grouped_topk(logits, logits, bias, 3, True, 1, 1, 2, 4.0)
+        self.assertTrue(torch.isnan(weights).all().item())
+
+    def test_e192_e204_eight_routed_plus_shared(self):
+        for experts in (192, 204, 224):
+            logits, bias = torch.zeros(1, experts), torch.zeros(experts)
+            for renormalize in (False, True):
+                with self.subTest(experts=experts, renormalize=renormalize):
+                    weights, ids = biased_grouped_topk(
+                        logits, logits, bias, 8, renormalize, 1, 1, 1, 4.0,
+                    )
+                    # Eight sigmoid(0)=0.5 routed weights sum to 4. The
+                    # appended shared weight is 4/scale before normalization.
+                    expected = [0.125] * 8 + [0.25] if renormalize else [0.5] * 8 + [1.0]
+                    self.assertEqual(ids.tolist(), [list(range(8)) + [experts]])
+                    torch.testing.assert_close(weights, torch.tensor([expected]), rtol=0, atol=0)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA/MACA GPU")
 class TestMoeGate(unittest.TestCase):
-    
-    def test_moe_gate_160_experts_bfloat16_f_0(self):
-        moe_gate_func(q_len=16, num_experts=160, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=2.5, test_name="test_moe_gate_160_experts_bfloat16_f_0")
+    @classmethod
+    def setUpClass(cls):
+        importlib.import_module("mcoplib.sgl_kernel")
 
-    # GLM5.2 config (topk=8, num_expert_group=1, topk_group=1, 160 experts, bf16).
-    # Adversarial near-tie inputs at the top-k boundary: reproduces the bf16
-    # gating precision bug (wrong expert selection) that caused the ~3% ceval
-    # accuracy drop. With the FP32-gate kernel fix this must pass; with the old
-    # bf16-gate kernel the sorted expert-id equality check fails.
-    def test_moe_gate_160_experts_bfloat16_glm_near_tie(self):
-        moe_gate_func(q_len=16, num_experts=160, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=2.5, test_name="test_moe_gate_160_experts_bfloat16_glm_near_tie", near_tie=True)
+    def _assert_close(self, actual, expected):
+        torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL, equal_nan=True)
 
-    # Same GLM config at 256 experts, near-tie adversarial input.
-    def test_moe_gate_256_experts_bfloat16_glm_near_tie(self):
-        moe_gate_func(q_len=16, num_experts=256, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=2.5, test_name="test_moe_gate_256_experts_bfloat16_glm_near_tie", near_tie=True)
+    def _assert_canaries(self, weights_storage, ids_storage):
+        for storage, sentinel in ((weights_storage, WEIGHT_CANARY), (ids_storage, ID_CANARY)):
+            for guard in (storage[:GUARD], storage[-GUARD:]):
+                self.assertTrue(torch.equal(guard.cpu(), torch.full_like(guard, sentinel, device="cpu")))
 
-    # ---- Grouped routing (num_expert_group>1) coverage ----
-    # These exercise the moe_topk_block_phase1 device path (fused_topk with
-    # NUM_GROUPS>1), which the single-group tests above never touch. This is the
-    # DeepSeek-V3 style config dispatched by LAUNCH_MOE_GATE(0,256,8,4,8):
-    # 256 experts, 8 groups (32 experts/group), top-4 groups, top-8 experts.
-    # The fp32 rewrite of moe_topk_block_phase1 (sigmoid, score+bias sort key,
-    # per-group top1+top2 group score, and all three warp sorts done in fp32)
-    # is validated here: the near-tie case fails on the old bf16-internal grouped
-    # code (wrong group/expert selection) and passes with the fp32 fix.
-    def test_moe_gate_256_experts_group8_bfloat16_deepseek(self):
-        moe_gate_func(q_len=16, num_experts=256, topk=8, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=2.5, test_name="test_moe_gate_256_experts_group8_bfloat16_deepseek")
+    def _assert_result(self, case, logits, bias, outputs):
+        weights, ids, weight_storage, id_storage = outputs
+        self._assert_canaries(weight_storage, id_storage)
+        self.assertEqual(weights.dtype, torch.float32)
+        self.assertEqual(ids.dtype, torch.int32)
+        self.assertEqual(tuple(weights.shape), (case.batch, case.output_topk))
+        self.assertEqual(tuple(ids.shape), (case.batch, case.output_topk))
+        actual_w, actual_ids = weights.cpu(), ids.cpu()
+        shared = case.shared or 0
+        routed_count = case.output_topk - int(shared > 0)
+        routed_ids = actual_ids[:, :routed_count]
+        self.assertTrue(((routed_ids >= 0) & (routed_ids < case.experts)).all().item())
+        if shared:
+            last = actual_ids[:, -1]
+            self.assertTrue(((last >= case.experts) & (last < case.experts + shared)).all().item())
+        if case.batch:
+            sorted_ids = routed_ids.sort(dim=1).values
+            self.assertTrue((sorted_ids[:, 1:] != sorted_ids[:, :-1]).all().item())
+        scores, choice = _cpu_scores(logits, bias)
+        undefined_nan_selection = case.pattern in ("nan_logits", "nan_bias")
+        if undefined_nan_selection:
+            # NaNs have no required selection order. Still require legal unique
+            # IDs and weights paired with whichever experts actually won.
+            expected_w = _weights_for_ids(scores, routed_ids, shared, case.renormalize, case.scale)
+        else:
+            expected_w, expected_ids = biased_grouped_topk(
+                logits, logits, bias, case.topk, case.renormalize,
+                case.groups, case.top_groups, shared, case.scale,
+            )
+            torch.testing.assert_close(routed_ids, expected_ids[:, :routed_count], rtol=0, atol=0)
+            # Check key order and tie breaking, without independently sorting
+            # IDs or weights (which would lose the ID/weight association).
+            keys = choice.gather(1, routed_ids.to(torch.int64))
+            ordered = (keys[:, :-1] > keys[:, 1:]) | (
+                (keys[:, :-1] == keys[:, 1:]) & (routed_ids[:, :-1] < routed_ids[:, 1:])
+            )
+            self.assertTrue(ordered.all().item())
+        self._assert_close(actual_w, expected_w)
+        # Independently reconstruct weights from the returned IDs as well.
+        paired_weights = _weights_for_ids(scores, routed_ids, shared, case.renormalize, case.scale)
+        self._assert_close(actual_w, paired_weights)
+        finite = torch.isfinite(expected_w) & torch.isfinite(actual_w)
+        a, b = actual_w[finite].double(), expected_w[finite].double()
+        if a.numel() and b.norm().item() > 0:
+            self.assertGreater(a.norm().item(), 0)
+            # Avoid cosine_similarity's default eps=1e-8, which distorts the
+            # cosine of valid tiny unnormalized sigmoid weights.
+            cosine = torch.dot(a, b) / (a.norm() * b.norm())
+            self.assertGreaterEqual(cosine.item(), 0.99999)
+        if case.pattern == "zero_sum":
+            if case.renormalize:
+                self.assertTrue(torch.isnan(actual_w).all().item(), "zero sigmoid sum must retain IEEE 0/0 NaNs")
+            else:
+                self.assertTrue((actual_w == 0).all().item())
+        if case.batch and not undefined_nan_selection and case.pattern != "zero_sum":
+            if case.renormalize:
+                self._assert_close(actual_w[:, :routed_count].sum(1), torch.ones(case.batch))
+                if shared:
+                    self._assert_close(actual_w[:, -1], torch.full((case.batch,), 1.0 / (case.scale or 1.0)))
+            elif shared:
+                self._assert_close(
+                    actual_w[:, -1], actual_w[:, :-1].sum(1) / (case.scale or 1.0)
+                )
 
-    def test_moe_gate_256_experts_group8_bfloat16_near_tie(self):
-        moe_gate_func(q_len=16, num_experts=256, topk=8, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=2.5, test_name="test_moe_gate_256_experts_group8_bfloat16_near_tie", near_tie=True)
+    def _run_case(self, case):
+        logits, bias = _make_inputs(case)
+        before_logits, before_bias = logits.clone(), bias.clone()
+        outputs = _allocate_outputs(case)
+        status = _launch(case, logits, bias, *outputs[:2])
+        self.assertEqual(status, 0)
+        torch.cuda.synchronize()
+        self._assert_result(case, logits, bias, outputs)
+        torch.testing.assert_close(logits, before_logits, rtol=0, atol=0, equal_nan=True)
+        torch.testing.assert_close(bias, before_bias, rtol=0, atol=0, equal_nan=True)
 
-    def test_moe_gate_256_experts_group8_float32_deepseek(self):
-        moe_gate_func(q_len=16, num_experts=256, topk=8, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=0, test_dtype=torch.float32, scale_factor=1.0, test_name="test_moe_gate_256_experts_group8_float32_deepseek")
+    def _run_graph(self, case, benchmark=False):
+        logits, bias = _make_inputs(case)
+        outputs = _allocate_outputs(case)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                _launch(case, logits, bias, *outputs[:2])
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            _launch(case, logits, bias, *outputs[:2])
+        # Mutate the same input buffers between replays to reject stale captured
+        # results. shared2 intentionally has no deterministic random-ID oracle.
+        for replay, pattern in enumerate(("random", "exact_tie", "bias_dominates")):
+            changed = case._replace(pattern=pattern)
+            new_logits, new_bias = _make_inputs(changed, seed=100 + replay)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                logits.copy_(new_logits)
+                bias.copy_(new_bias)
+                outputs[0].fill_(float("nan"))
+                outputs[1].fill_(-1)
+                graph.replay()
+            stream.synchronize()
+            self._assert_result(changed, logits, bias, outputs)
+        if benchmark:
+            with torch.cuda.stream(stream):
+                elapsed_us = _time_launches(graph.replay)
+            self._assert_result(changed, logits, bias, outputs)
+            _print_performance(case, "graph", elapsed_us)
 
-    def test_moe_gate_160_experts_bfloat16_f_1(self):
-        moe_gate_func(q_len=16, num_experts=160, topk=9, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=1, test_dtype=torch.float32, scale_factor=1.0, test_name="test_moe_gate_160_experts_bfloat16_f_1")
+    def _run_nondefault_stream(self, case):
+        logits, bias = _make_inputs(case)
+        outputs = _allocate_outputs(case)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            # Writes before the operator and copies after it must all respect
+            # this stream; validating only after a global sync can hide misuse.
+            logits.neg_()
+            bias.neg_()
+            _launch(case, logits, bias, *outputs[:2])
+            observed_w, observed_ids = outputs[0].clone(), outputs[1].clone()
+            event = torch.cuda.Event()
+            event.record()
+        event.synchronize()
+        self._assert_result(case, logits, bias, (observed_w, observed_ids, *outputs[2:]))
 
-    def test_moe_gate_256_experts_float32_t_1(self):
-        moe_gate_func(q_len=16, num_experts=256, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.float32, scale_factor=1.0,test_name="test_moe_gate_256_experts_float32_t_1")
+    def test_scale_changes_only_shared_slot(self):
+        for shared, experts, groups, kg in ((0, 204, 1, 1), (1, 192, 1, 1), (1, 204, 1, 1),(1, 224, 1, 1),(0, 224, 1, 1),
+                                            (1, 256, 8, 4), (2, 256, 8, 4)):
+            for renormalize in (False, True):
+                with self.subTest(shared=shared, renormalize=renormalize, experts=experts):
+                    topk = 9 if shared and experts not in (192, 204, 224) else 8
+                    base = GateCase(7, experts, topk, groups, kg, shared, renormalize)
+                    logits, bias = _make_inputs(base)
+                    results = []
+                    for scale in (None, 0.5, 2.5, 8.0):
+                        case = base._replace(scale=scale)
+                        outputs = _allocate_outputs(case)
+                        _launch(case, logits, bias, *outputs[:2])
+                        torch.cuda.synchronize()
+                        self._assert_result(case, logits, bias, outputs)
+                        results.append((outputs[0].cpu(), outputs[1].cpu()))
+                    routed_count = base.output_topk - int(shared > 0)
+                    for weights, ids in results[1:]:
+                        torch.testing.assert_close(ids[:, :routed_count], results[0][1][:, :routed_count], rtol=0, atol=0)
+                        self._assert_close(weights[:, :routed_count], results[0][0][:, :routed_count])
 
-    def test_moe_gate_256_experts_float16_t_1(self):
-        moe_gate_func(q_len=6, num_experts=256, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=2.5,test_name="test_moe_gate_256_experts_float16_t_1")
+    def test_current_device_guard(self):
+        if torch.cuda.device_count() < 2:
+            self.skipTest("requires two GPUs")
+        case = GateCase(7, 204)
+        initial = torch.cuda.current_device()
+        target = (initial + 1) % torch.cuda.device_count()
+        try:
+            logits, bias = _make_inputs(case, device=f"cuda:{target}")
+            outputs = _allocate_outputs(case, device=f"cuda:{target}")
+            torch.cuda.set_device(initial)
+            _launch(case, logits, bias, *outputs[:2])
+            torch.cuda.synchronize(target)
+            self.assertEqual(torch.cuda.current_device(), initial)
+            self._assert_result(case, logits, bias, outputs)
+        finally:
+            torch.cuda.set_device(initial)
 
-    def test_moe_gate_288_experts_float32_t_0(self):
-        moe_gate_func(q_len=32, num_experts=288, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.float32, scale_factor=1.0,test_name="test_moe_gate_288_experts_float32_t_0")
+    def _run_invalid(self, mutation):
+        case = GateCase(2, 192)
+        logits, bias = _make_inputs(case)
+        outputs = _allocate_outputs(case)
+        weights, ids = outputs[:2]
+        args = dict(logits=logits, bias=bias, weights=weights, ids=ids, topk=8,
+                    renormalize=True, groups=1, top_groups=1, shared=0, scale=2.5)
+        if mutation.startswith("cpu_"):
+            name = mutation[4:]
+            args[name] = args[name].cpu()
+        elif mutation.startswith("other_device_"):
+            if torch.cuda.device_count() < 2:
+                self.skipTest("requires two GPUs")
+            name = mutation[len("other_device_"):]
+            other = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+            args[name] = args[name].cpu().to(f"cuda:{other}")
+        elif mutation == "logits_rank0":
+            args["logits"] = logits[0, 0]
+        elif mutation == "logits_rank1":
+            args["logits"] = logits[0]
+        elif mutation == "logits_rank3":
+            args["logits"] = logits.unsqueeze(0)
+        elif mutation == "bias_rank0":
+            args["bias"] = bias[0]
+        elif mutation == "bias_rank2":
+            args["bias"] = bias.unsqueeze(0)
+        elif mutation == "bias_length":
+            args["bias"] = bias[:-1]
+        elif mutation == "logits_noncontiguous":
+            args["logits"] = torch.empty(192, 2, device=logits.device).t()
+        elif mutation == "bias_noncontiguous":
+            args["bias"] = torch.empty(384, device=bias.device)[::2]
+        elif mutation.endswith("_noncontiguous"):
+            name = mutation.split("_")[0]
+            args[name] = torch.empty((2, 16), dtype=args[name].dtype, device=logits.device)[:, ::2]
+        elif mutation.startswith(("weights_", "ids_")):
+            name, change = mutation.split("_", 1)
+            tensor = args[name]
+            if change == "rank1":
+                args[name] = tensor.flatten()
+            elif change == "rank3":
+                args[name] = tensor.unsqueeze(0)
+            elif change == "batch":
+                args[name] = torch.empty((3, 8), dtype=tensor.dtype, device=tensor.device)
+            elif change == "columns":
+                args[name] = torch.empty((2, 9), dtype=tensor.dtype, device=tensor.device)
+            else:
+                args[name] = tensor.to(getattr(torch, change))
+        elif mutation.startswith("dtype_"):
+            dtype = getattr(torch, mutation[len("dtype_"):])
+            args["logits"], args["bias"] = logits.to(dtype), bias.to(dtype)
+        elif mutation == "bias_dtype_mismatch":
+            args["bias"] = bias.to(torch.float16)
+        elif mutation.startswith("topk_"):
+            args["topk"] = int(mutation[len("topk_"):])
+        elif mutation.startswith("groups_"):
+            args["groups"] = int(mutation[len("groups_"):])
+        elif mutation.startswith("topgroups_"):
+            args["top_groups"] = int(mutation[len("topgroups_"):])
+        elif mutation.startswith("shared_") and mutation != "shared_missing_output":
+            args["shared"] = int(mutation[len("shared_"):])
+            if args["shared"] > 0:
+                args["topk"] = 9
+                args["weights"] = torch.empty(2, 9, device=logits.device)
+                args["ids"] = torch.empty(2, 9, dtype=torch.int32, device=logits.device)
+        elif mutation.startswith("scale_"):
+            # Validate scales even if no shared slot is requested.
+            args["scale"] = float(mutation[len("scale_"):])
+        elif mutation == "unsupported_experts":
+            args["logits"] = torch.empty(2, 200, device=logits.device)
+            args["bias"] = torch.empty(200, device=logits.device)
+        elif mutation == "unsupported_group_tuple":
+            args["logits"] = torch.empty(2, 256, device=logits.device)
+            args["bias"] = torch.empty(256, device=logits.device)
+            args["groups"], args["top_groups"] = 4, 2
+        elif mutation.startswith("shared1_topk9_e"):
+            # Match the host's topk+shared output shape so rejection must
+            # reach unsupported dispatch, rather than the shape check.
+            experts = int(mutation[len("shared1_topk9_e"):])
+            args["logits"] = torch.zeros(2, experts, device=logits.device)
+            args["bias"] = torch.zeros(experts, device=logits.device)
+            args["shared"], args["topk"] = 1, 9
+            outputs = _allocate_outputs(GateCase(2, experts, topk=9, shared=1))
+            weights, ids = outputs[:2]
+            args["weights"], args["ids"] = weights, ids
+        elif mutation == "shared_missing_output":
+            args["shared"] = 1
+        elif mutation == "legacy_topk_dispatch_mismatch":
+            # Legacy macro dispatch used to match E/G/KG/shared but ignore K.
+            args["logits"] = torch.empty(2, 160, device=logits.device)
+            args["bias"] = torch.empty(160, device=logits.device)
+            args["topk"] = 16
+            args["weights"] = torch.empty(2, 16, device=logits.device)
+            args["ids"] = torch.empty(2, 16, dtype=torch.int32, device=logits.device)
+        elif mutation == "empty_batch_still_validates":
+            args["logits"] = logits[:0]
+            args["weights"] = weights[:0]
+            args["ids"] = ids[:0].to(torch.int64)
+        elif mutation == "overlap_logits_weights":
+            args["weights"] = logits.flatten()[:16].view(2, 8)
+        elif mutation == "overlap_bias_weights":
+            args["weights"] = bias[:16].view(2, 8)
+        elif mutation == "overlap_logits_ids":
+            args["ids"] = logits.view(torch.int32).flatten()[:16].view(2, 8)
+        elif mutation == "overlap_outputs":
+            args["ids"] = weights.view(torch.int32)
+        else:
+            raise ValueError(mutation)
+        diagnostic = r"fused_moe_gate_opt|Invalid arguments with TOPK"
+        if mutation.startswith("shared1_topk9_e"):
+            diagnostic = r"Invalid arguments with TOPK = 9"
+        if mutation.startswith("overlap_"):
+            diagnostic += r"|unsupported operation:.*single memory location"
+        with self.assertRaisesRegex(
+            RuntimeError, diagnostic,
+            msg=f"missing TORCH_CHECK for {mutation}",
+        ):
+            torch.ops.sgl_kernel.fused_moe_gate_opt(
+                args["logits"], args["bias"], args["weights"], args["ids"],
+                args["topk"], args["renormalize"], args["groups"], args["top_groups"], args["shared"], args["scale"],
+            )
+        # A host validation failure must not enqueue a kernel or touch outputs.
+        torch.cuda.synchronize()
+        self._assert_canaries(outputs[2], outputs[3])
+        self.assertTrue(torch.isnan(weights).all().item())
+        self.assertTrue((ids == -1).all().item())
 
-    def test_moe_gate_288_experts_float16_t_0(self):
-        moe_gate_func(q_len=32, num_experts=288, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=1.0,test_name="test_moe_gate_288_experts_float16_t_0")
+    def test_invalid_shared_scales(self):
+        for shared in (1, 2):
+            for scale in (0.0, -1.0, float("nan"), float("inf"), -float("inf"), 1e-300, 1e300):
+                with self.subTest(shared=shared, scale=scale):
+                    case = GateCase(2, 256, 9, 8, 4, shared, scale=scale)
+                    logits, bias = _make_inputs(case)
+                    outputs = _allocate_outputs(case)
+                    with self.assertRaisesRegex(RuntimeError, r"fused_moe_gate_opt"):
+                        _launch(case, logits, bias, *outputs[:2])
+                    torch.cuda.synchronize()
+                    self._assert_canaries(outputs[2], outputs[3])
+                    self.assertTrue(torch.isnan(outputs[0]).all().item())
+                    self.assertTrue((outputs[1] == -1).all().item())
 
-    def test_moe_gate_896_experts_bfloat16_topk16(self):
-        # kimi-k3 配置: 896 路由专家, 16 选, 无共享专家, 单组
-        moe_gate_func(q_len=16, num_experts=896, topk=16, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=1.0, test_name="test_moe_gate_896_experts_bfloat16_topk16")
 
-    def test_moe_gate_896_experts_float32_topk16(self):
-        moe_gate_func(q_len=16, num_experts=896, topk=16, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.float32, scale_factor=2.5, test_name="test_moe_gate_896_experts_float32_topk16")
+def _time_launches(call):
+    for _ in range(10):
+        call()
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    start.record()
+    for _ in range(100):
+        call()
+    end.record()
+    end.synchronize()
+    return start.elapsed_time(end) * 1000.0 / 100
 
-    def test_moe_gate_896_experts_float16_topk16(self):
-        moe_gate_func(q_len=32, num_experts=896, topk=16, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.float16, scale_factor=1.0, test_name="test_moe_gate_896_experts_float16_topk16")
 
-    # def test_moe_gate_256_experts_bfloat16_f_1(self):
-    #     moe_gate_func(q_len=16, num_experts=256, topk=9, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=1, test_dtype=torch.bfloat16, scale_factor=1.0)
+def _print_performance(case, mode, elapsed_us):
+    element_size = torch.empty((), dtype=case.dtype).element_size()
+    # Nominal algorithmic traffic: one full gate row and bias row per token,
+    # plus FP32 weights and int32 IDs. Bias caching is intentionally not modeled.
+    nominal_bytes = case.batch * (2 * case.experts * element_size + case.output_topk * 8)
+    unique_bytes = (case.batch + 1) * case.experts * element_size + case.batch * case.output_topk * 8
+    nominal_gbs = nominal_bytes / (elapsed_us * 1000.0) if elapsed_us > 0 else float("nan")
+    print(
+        f"fused_moe_gate_opt {mode}: {DTYPE_NAMES[case.dtype]} B={case.batch} E={case.experts} "
+        f"K={case.topk} G={case.groups} KG={case.top_groups} shared={case.shared} "
+        f"10warmup/100timed mean={elapsed_us:.3f}us nominal_bytes={nominal_bytes} "
+        f"unique_bytes={unique_bytes} nominal_BW={nominal_gbs:.3f}GB/s",
+        flush=True,
+    )
 
-    # def test_moe_gate_256_experts_float16_t_0(self):
-    #     moe_gate_func(q_len=16, num_experts=256, topk=8, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=0, test_dtype=torch.float16, scale_factor=1.0)
 
-    # def test_moe_gate_256_experts_float16_f_0(self):
-    #     moe_gate_func(q_len=16, num_experts=256, topk=8, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=0, test_dtype=torch.float16, scale_factor=1.0)
+def _case_method(case, runner="_run_case"):
+    def test(self):
+        getattr(self, runner)(case)
+    return test
 
-    # def test_moe_gate_256_experts_float16_t_1(self):
-    #     moe_gate_func(q_len=16, num_experts=256, topk=9, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=1, test_dtype=torch.float16, scale_factor=1.0)
 
-    # def test_moe_gate_256_experts_float16_f_1(self):
-    #     moe_gate_func(q_len=16, num_experts=256, topk=9, num_expert_group=8, top_k_group=4, renormalize=True, num_shared_experts=1, test_dtype=torch.float16, scale_factor=1.0)
+def _invalid_method(mutation):
+    def test(self):
+        self._run_invalid(mutation)
+    return test
 
-    # def test_moe_gate_384_experts_bfloat16_t_0(self):
-    #     moe_gate_func(q_len=16, num_experts=384, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=1.0)
 
-    # def test_moe_gate_384_experts_bfloat16_f_0(self):
-    #     moe_gate_func(q_len=16, num_experts=384, topk=8, num_expert_group=1, top_k_group=1, renormalize=False, num_shared_experts=0, test_dtype=torch.bfloat16, scale_factor=1.0)
+def _benchmark_method(case):
+    def test(self):
+        logits, bias = _make_inputs(case)
+        outputs = _allocate_outputs(case)
+        elapsed_us = _time_launches(lambda: _launch(case, logits, bias, *outputs[:2]))
+        self._assert_result(case, logits, bias, outputs)
+        _print_performance(case, "direct", elapsed_us)
+        self._run_graph(case, benchmark=True)
+    return test
 
-    # def test_moe_gate_384_experts_bfloat16_t_1(self):
-    #     moe_gate_func(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=1, test_dtype=torch.bfloat16, scale_factor=1.0)
 
-    # def test_moe_gate_384_experts_bfloat16_f_1(self): #this case will failed, max weights diff 1e-2
-    #     moe_gate_func(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=False, num_shared_experts=1, test_dtype=torch.bfloat16, scale_factor=1.0)
+def _register(name, method):
+    if hasattr(TestMoeGate, name):
+        raise AssertionError(f"duplicate test name: {name}")
+    method.__name__ = name
+    setattr(TestMoeGate, name, method)
 
-    # def test_moe_gate_384_experts_float16_t_0(self):
-    #     moe_gate_func(q_len=16, num_experts=384, topk=8, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=0, test_dtype=torch.float16, scale_factor=1.0)
 
-    # def test_moe_gate_384_experts_float16_f_0(self):
-    #     moe_gate_func(q_len=16, num_experts=384, topk=8, num_expert_group=1, top_k_group=1, renormalize=False, num_shared_experts=0, test_dtype=torch.float16, scale_factor=1.0)
+def _label(case):
+    return (
+        f"{DTYPE_NAMES[case.dtype]}_b{case.batch}_e{case.experts}_k{case.topk}"
+        f"_g{case.groups}_kg{case.top_groups}_s{case.shared}_r{int(case.renormalize)}_{case.pattern}"
+    )
 
-    # def test_moe_gate_384_experts_float16_t_1(self):
-    #     moe_gate_func(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=1, test_dtype=torch.float16, scale_factor=1.0)
 
-    # def test_moe_gate_384_experts_float16_f_1(self):
-    #     moe_gate_func(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=False, num_shared_experts=1, test_dtype=torch.float16, scale_factor=1.0)
+# 108 new-path cases, individually discoverable by unittest/pytest.
+TYPICAL_CASES = []
+for experts in (192, 204, 224):
+    for dtype_index, dtype in enumerate(DTYPES):
+        for batch_index, batch in enumerate((0, 1, 2, 7, 16, 33, 65, 257, 513)):
+            for renormalize in (False, True):
+                TYPICAL_CASES.append(GateCase(
+                    batch, experts, shared=None if batch_index % 2 else 0,
+                    renormalize=renormalize, dtype=dtype,
+                    scale=(None, 0.5, 2.5)[(batch_index + dtype_index) % 3],
+                ))
 
-    # def test_moe_gate_384_experts_float32_t_2(self):
-    #     moe_gate_func_more_share_experts(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=2, test_dtype=torch.float16, scale_factor=1.0)
+# Every existing supported tuple, including grouped shared0/shared1/shared2.
+# Tuple order: E, G, KG, K, shared.
+LEGACY_TUPLES = (
+    (160, 1, 1, 8, 0), (256, 1, 1, 8, 0), (288, 1, 1, 8, 0),
+    (320, 1, 1, 8, 0), (384, 1, 1, 8, 0), (448, 1, 1, 8, 0),
+    (896, 1, 1, 16, 0), (256, 8, 4, 8, 0),
+    (160, 1, 1, 9, 1), (256, 1, 1, 9, 1), (320, 1, 1, 9, 1),
+    (384, 1, 1, 9, 1), (448, 1, 1, 9, 1), (256, 8, 4, 9, 1),
+    (320, 1, 1, 9, 2), (384, 1, 1, 9, 2), (448, 1, 1, 9, 2), (256, 8, 4, 9, 2),
+)
+for config_index, (experts, groups, kg, topk, shared) in enumerate(LEGACY_TUPLES):
+    for dtype_index, dtype in enumerate(DTYPES):
+        for renormalize in (False, True):
+            batch = (1, 2, 7, 16, 33, 65, 257, 513)[(config_index + dtype_index) % 8]
+            TYPICAL_CASES.append(GateCase(
+                batch, experts, topk, groups, kg, shared, renormalize, dtype,
+                (None, 0.5, 1.0, 2.5, 8.0)[(config_index + dtype_index) % 5],
+            ))
+# E192/E204 shared1: eight routed IDs followed by the fixed shared ID E.
+for experts in (192, 204, 224):
+    for dtype_index, dtype in enumerate(DTYPES):
+        for batch_index, batch in enumerate((0, 1, 2, 7, 16, 33, 65, 257, 513)):
+            for renormalize in (False, True):
+                TYPICAL_CASES.append(GateCase(
+                    batch, experts, shared=1, renormalize=renormalize, dtype=dtype,
+                    scale=(None, 0.5, 2.5)[(batch_index + dtype_index) % 3],
+                ))
+assert len(TYPICAL_CASES) >= 100
+for case in TYPICAL_CASES:
+    _register("test_typical_" + _label(case), _case_method(case))
 
-    # def test_moe_gate_384_experts_float32_f_2(self):
-    #     moe_gate_func_more_share_experts(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=False, num_shared_experts=2, test_dtype=torch.float16, scale_factor=1.0)
+# Keep the original GLM near-tie regressions and broaden them to all input types,
+# both normalization modes, non-power-of-two padding, grouped selection, and K16.
+EDGE_CASES = []
+EDGE_TUPLES = (
+    (160, 1, 1, 8, 0), (192, 1, 1, 8, 0), (204, 1, 1, 8, 0),
+    (192, 1, 1, 8, 1), (204, 1, 1, 8, 1),
+    (256, 1, 1, 8, 0), (256, 8, 4, 8, 0), (256, 8, 4, 9, 1),
+    (256, 8, 4, 9, 2), (896, 1, 1, 16, 0),
+)
+for experts, groups, kg, topk, shared in EDGE_TUPLES:
+    for dtype in DTYPES:
+        for renormalize in (False, True):
+            for pattern in ("exact_tie", "near_tie", "padding", "bias_dominates", "huge", "zero_sum"):
+                EDGE_CASES.append(GateCase(2, experts, topk, groups, kg, shared, renormalize, dtype, 2.5, pattern))
+for shared in (0, 1, 2):
+    for dtype in DTYPES:
+        for renormalize in (False, True):
+            EDGE_CASES.append(GateCase(0, 256, 9 if shared else 8, 8, 4, shared, renormalize, dtype, None))
+            EDGE_CASES.append(GateCase(7, 256, 9 if shared else 8, 8, 4, shared, renormalize, dtype, 2.5, "group_tie"))
+            for pattern in ("inf_logits", "inf_bias", "nan_logits", "nan_bias"):
+                EDGE_CASES.append(GateCase(2, 256, 9 if shared else 8, 8, 4, shared, renormalize, dtype, 2.5, pattern))
+for experts in (192, 204, 896):
+    for dtype in DTYPES:
+        for renormalize in (False, True):
+            for pattern in ("neginf_bias", "nan_logits", "nan_bias"):
+                EDGE_CASES.append(GateCase(
+                    2, experts, 16 if experts == 896 else 8,
+                    renormalize=renormalize, dtype=dtype, pattern=pattern,
+                ))
+for experts in (192, 204, 224):
+    for dtype in DTYPES:
+        for renormalize in (False, True):
+            for pattern in ("neginf_bias", "inf_logits", "inf_bias", "nan_logits", "nan_bias"):
+                EDGE_CASES.append(GateCase(
+                    2, experts, shared=1, renormalize=renormalize, dtype=dtype, pattern=pattern,
+                ))
+for case in EDGE_CASES:
+    _register("test_edge_" + _label(case), _case_method(case))
 
-    # def test_moe_gate_384_experts_float32_t_3(self):
-    #     moe_gate_func_more_share_experts(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=3, test_dtype=torch.bfloat16, scale_factor=1.0)
+GRAPH_CASES = []
+for dtype in DTYPES:
+    for renormalize in (False, True):
+        GRAPH_CASES.extend((
+            GateCase(33, 192, renormalize=renormalize, dtype=dtype, scale=None),
+            GateCase(65, 204, renormalize=renormalize, dtype=dtype),
+            GateCase(33, 192, shared=1, renormalize=renormalize, dtype=dtype, scale=None),
+            GateCase(513, 204, shared=1, renormalize=renormalize, dtype=dtype),
+            GateCase(7, 160, 9, 1, 1, 1, renormalize, dtype),
+            GateCase(513, 256, 9, 8, 4, 2, renormalize, dtype),
+        ))
+for case in GRAPH_CASES:
+    _register("test_graph_" + _label(case), _case_method(case, "_run_graph"))
+for dtype in DTYPES:
+    for case in (GateCase(65, 204, dtype=dtype), GateCase(513, 256, 9, 8, 4, 2, dtype=dtype),
+                 GateCase(65, 192, shared=1, dtype=dtype), GateCase(513, 204, shared=1, dtype=dtype)):
+        _register("test_stream_" + _label(case), _case_method(case, "_run_nondefault_stream"))
 
-    # def test_moe_gate_384_experts_float32_t_4(self):
-    #     moe_gate_func_more_share_experts(q_len=16, num_experts=384, topk=9, num_expert_group=1, top_k_group=1, renormalize=True, num_shared_experts=4, test_dtype=torch.bfloat16, scale_factor=1.0)
+INVALID_CASES = (
+    "cpu_logits", "cpu_bias", "cpu_weights", "cpu_ids",
+    "other_device_bias", "other_device_weights", "other_device_ids",
+    "logits_rank0", "logits_rank1", "logits_rank3", "bias_rank0", "bias_rank2",
+    "logits_noncontiguous", "bias_noncontiguous", "weights_noncontiguous", "ids_noncontiguous",
+    "weights_rank1", "weights_rank3",
+    "ids_rank1", "ids_rank3",
+    "weights_float16", "weights_bfloat16", "weights_float64",
+    "ids_int64", "ids_int16", "ids_float32", "ids_bool",
+    "dtype_float64", "dtype_int32", "dtype_bool", "bias_dtype_mismatch",
+    "topk_-1", "topk_0", "topk_7", "topk_10", "topk_17",
+    "groups_-1", "groups_0", "groups_5", "topgroups_-1", "topgroups_0", "topgroups_2",
+    "shared_-1", "shared_3",
+    "scale_0", "scale_-0.0", "scale_-1", "scale_nan", "scale_inf", "scale_-inf",
+    "scale_5e-324", "scale_1e-39", "scale_1e-300", "scale_1e300",
+    "unsupported_experts", "unsupported_group_tuple",
+    "empty_batch_still_validates", "overlap_logits_weights", "overlap_bias_weights",
+    "overlap_logits_ids", "overlap_outputs",
+)
+for index, mutation in enumerate(INVALID_CASES):
+    _register(f"test_invalid_{index:02d}_{mutation.replace('-', 'minus').replace('.', '_')}", _invalid_method(mutation))
 
-if __name__ == '__main__':
+BENCHMARK_CASES = []
+for dtype in DTYPES:
+    BENCHMARK_CASES.extend((
+        GateCase(1, 192, dtype=dtype), GateCase(257, 204, dtype=dtype),
+        GateCase(1, 192, shared=1, dtype=dtype), GateCase(257, 204, shared=1, dtype=dtype),
+        GateCase(513, 256, 9, 8, 4, 2, dtype=dtype), GateCase(33, 896, 16, dtype=dtype),
+    ))
+for case in BENCHMARK_CASES:
+    _register("test_performance_" + _label(case), _benchmark_method(case))
+
+if __name__ == "__main__":
+    print(
+        f"fused_moe_gate_opt: {len(TYPICAL_CASES)} typical dtype/shape cases, "
+        f"{len(EDGE_CASES)} edge cases, {len(GRAPH_CASES)} graph cases, "
+        f"{len(INVALID_CASES)} generated invalid-input cases, "
+        f"{len(BENCHMARK_CASES)} direct+graph benchmarks"
+    )
     unittest.main()

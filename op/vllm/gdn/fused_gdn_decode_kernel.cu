@@ -1,19 +1,33 @@
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
 /*
  * SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  */
 
 #include <cstdint>
+#include <string>
+#if !defined(USE_MACA)
+#include <cooperative_groups.h>
+#endif
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/all.h>
-
 #include "../torch_utils.h"
 #include "../cuda_compat.h"
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 namespace {
+
+#if !defined(USE_MACA)
+namespace cg = cooperative_groups;
+#endif
 
 template <typename StateT>
 __device__ __forceinline__ void cp_async_16b(StateT* smem_ptr, const StateT* gmem_ptr) {
@@ -88,7 +102,8 @@ constexpr int kWarps = kThreads / 32;
 constexpr int kChunkV = 32;
 constexpr int kNumChunks = kDimV / kChunkV;
 constexpr int kRowsPerWarp = kChunkV / kWarps;
-constexpr int kMaxMtpTokens = 8;
+constexpr int kMaxMtpTokens = 9;
+constexpr int kTokenPasses = (kMaxMtpTokens + kWarps - 1) / kWarps;
 constexpr int kDtBiasFloat32 = 0;
 constexpr int kDtBiasBFloat16 = 1;
 constexpr int kDtBiasFloat16 = 2;
@@ -146,7 +161,11 @@ __device__ __forceinline__ Sum2 warp_reduce_sum_pair(float x, float y) {
   return {x, y};
 }
 
-template <typename StateT>
+// SplitV > 1 splits the V rows of one (request, value head) over a cluster of
+// SplitV CTAs along blockIdx.z, so small batches fill more SMs. The gated
+// RMSNorm over V then needs the partial sums of the other CTAs (via DSMEM).
+template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
+          int SplitV>
 __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     const __nv_bfloat16* __restrict__ mixed_qkv,
     const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
@@ -158,8 +177,20 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     int H, int HV, int state_indices_width, int dt_bias_type,
     bool norm_weight_is_bf16, float scale, float norm_eps,
     GdnDecodeStrides strides) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  // Reduce binary size on architectures without cluster support.
+  if constexpr (SplitV > 1) {
+    __trap();
+    return;
+  }
+#endif
+  constexpr int kChunksPerCta = kNumChunks / SplitV;
+  constexpr int kSliceV = kDimV / SplitV;
   const int request = blockIdx.x;
   const int value_head = blockIdx.y;
+  const int split_rank = SplitV == 1 ? 0 : static_cast<int>(blockIdx.z);
+  const int first_chunk = split_rank * kChunksPerCta;
+  const int slice_begin = split_rank * kSliceV;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
@@ -176,9 +207,9 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
           ? state_indices[request * state_indices_width + accepted - 1]
           : 0;
   if (source_slot <= 0 || num_tokens > kMaxMtpTokens) {
-    for (int linear = tid; linear < num_tokens * kDimV; linear += kThreads) {
-      const int token = bos + linear / kDimV;
-      const int value = linear % kDimV;
+    for (int linear = tid; linear < num_tokens * kSliceV; linear += kThreads) {
+      const int token = bos + linear / kSliceV;
+      const int value = slice_begin + linear % kSliceV;
       const int64_t out_offset =
           (static_cast<int64_t>(token) * HV + value_head) * kDimV + value;
       out[out_offset] = __float2bfloat16(0.0f);
@@ -186,7 +217,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
     return;
   }
 
-  const int key_head = value_head / 8;
+  const int key_head = value_head / ValueHeadsPerKeyHead;
   __shared__ StateT shared_state[2][kChunkV][kDimK];
   __shared__ float shared_q[kMaxMtpTokens][kDimK];
   __shared__ float shared_k[kMaxMtpTokens][kDimK];
@@ -194,15 +225,19 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   __shared__ __nv_bfloat16 shared_out[kMaxMtpTokens][kDimV];
   __shared__ float shared_decay[kMaxMtpTokens];
   __shared__ float shared_beta[kMaxMtpTokens];
+  __shared__ float shared_sum_square[kMaxMtpTokens];
 
   StateT* source_state =
       state + static_cast<int64_t>(source_slot) * strides.state_slot +
       value_head * kDimV * kDimK;
-  copy_state_chunk<StateT, kChunkV, kDimK, 2>(&shared_state[0][0][0],
-                                              source_state, 0, tid, kThreads);
+  copy_state_chunk<StateT, kChunkV, kDimK, 2>(
+      &shared_state[0][0][0], source_state, first_chunk, tid, kThreads);
 
-  if (warp < num_tokens) {
-    const int t = warp;
+  // One warp per token. kMaxMtpTokens exceeds kWarps, so warps stride.
+  // kTokenPasses bounds the trip count, so the compiler unrolls the passes.
+#pragma unroll
+  for (int pass = 0, t = warp; pass < kTokenPasses && t < num_tokens;
+       ++pass, t += kWarps) {
     const int token = bos + t;
     const int64_t mixed_base = static_cast<int64_t>(token) * strides.mixed_row;
     float q_values[4];
@@ -254,10 +289,11 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   }
 
 #pragma unroll
-  for (int chunk = 0; chunk < kNumChunks; ++chunk) {
+  for (int cta_chunk = 0; cta_chunk < kChunksPerCta; ++cta_chunk) {
+    const int chunk = first_chunk + cta_chunk;
     cp_async_wait_all();
     __syncthreads();
-    if (chunk + 1 < kNumChunks) {
+    if (cta_chunk + 1 < kChunksPerCta) {
       copy_state_chunk<StateT, kChunkV, kDimK, 2>(
           &shared_state[0][0][0], source_state, chunk + 1, tid, kThreads);
     }
@@ -319,8 +355,12 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
             __float2bfloat16(dot_hq_23.y);
       }
 
+      // num_tokens (accepted draft tokens) can exceed the per-request slot
+      // table width; those trailing tokens have no slot to write.
       const int destination_slot =
-          state_indices[request * state_indices_width + t];
+          t < state_indices_width
+              ? state_indices[request * state_indices_width + t]
+              : 0;
       if (destination_slot > 0) {
         StateT* destination_state =
             state +
@@ -337,26 +377,20 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
   }
   __syncthreads();
 
-  if (warp < num_tokens) {
-    const int t = warp;
-    float output_values[4];
-    float sum_square = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int value = lane + i * 32;
-      output_values[i] = __bfloat162float(shared_out[t][value]);
-      sum_square += output_values[i] * output_values[i];
-    }
-    sum_square = warp_reduce_sum(sum_square);
+  constexpr int kValuesPerLane = kSliceV / 32;
+  const auto write_token = [&](int t, float sum_square) {
     const float rstd =
         rsqrtf(sum_square / static_cast<float>(kDimV) + norm_eps);
     const int token = bos + t;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int value = lane + i * 32;
-      const float gate = silu_fast(__bfloat162float(
+    for (int i = 0; i < kValuesPerLane; ++i) {
+      const int value = slice_begin + lane + i * 32;
+      const float output_value = __bfloat162float(shared_out[t][value]);
+      const float gate_input = __bfloat162float(
           output_gate[static_cast<int64_t>(token) * strides.gate_row +
-                      value_head * kDimV + value]));
+                      value_head * kDimV + value]);
+      const float gate =
+          SigmoidGate ? sigmoid_fast(gate_input) : silu_fast(gate_input);
       const float weight =
           norm_weight_is_bf16
               ? __bfloat162float(
@@ -364,24 +398,105 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
               : static_cast<const float*>(norm_weight)[value];
       const int64_t out_offset =
           (static_cast<int64_t>(token) * HV + value_head) * kDimV + value;
-      out[out_offset] =
-          __float2bfloat16(output_values[i] * rstd * weight * gate);
+      out[out_offset] = __float2bfloat16(output_value * rstd * weight * gate);
     }
+  };
+
+#pragma unroll
+  for (int pass = 0, t = warp; pass < kTokenPasses && t < num_tokens;
+       ++pass, t += kWarps) {
+    float sum_square = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kValuesPerLane; ++i) {
+      const float value =
+          __bfloat162float(shared_out[t][slice_begin + lane + i * 32]);
+      sum_square += value * value;
+    }
+    sum_square = warp_reduce_sum(sum_square);
+    if constexpr (SplitV == 1) {
+      write_token(t, sum_square);
+    } else if (lane == 0) {
+      shared_sum_square[t] = sum_square;
+    }
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !defined(USE_MACA)
+  // Sum the partial sums of squares of all CTAs in the cluster via DSMEM.
+  if constexpr (SplitV > 1) {
+    cg::cluster_group cluster = cg::this_cluster();
+    cluster.sync();
+    for (int t = warp; t < num_tokens; t += kWarps) {
+      float sum_square = 0.0f;
+  #pragma unroll
+      for (int rank = 0; rank < SplitV; ++rank) {
+        sum_square += cluster.map_shared_rank(shared_sum_square, rank)[t];
+      }
+      write_token(t, sum_square);
+    }
+    cluster.sync();  // keep shared_sum_square alive for remote readers
+  }
+#endif
+}
+
+// Split V over a cluster while the split grid still fits in one wave (2 CTAs
+// per SM). On B300 this picks 4 up to 2 requests and 2 at 4 requests (value
+// heads HV=32).
+int choose_split_v(int num_blocks, int device) {
+  int major = 0, num_sms = 0;
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+  cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device);
+  if (major < 9) {
+    return 1;
+  }
+  for (const int split : {4, 2}) {
+    if (num_blocks * split <= 2 * num_sms) {
+      return split;
+    }
+  }
+  return 1;
+}
+
+// MACA has no CTA-cluster / DSMEM support: SplitV == 1 launches with the
+// standard <<<>>> syntax, SplitV > 1 is compiled only on CUDA.
+template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate,
+          int SplitV, typename... Args>
+cudaError_t launch_split(dim3 grid, cudaStream_t stream, Args... args) {
+  if constexpr (SplitV == 1) {
+    gdn_decode_post_conv_mtp_kernel<StateT, ValueHeadsPerKeyHead, SigmoidGate,
+                                    1><<<grid, kThreads, 0, stream>>>(args...);
+    return cudaGetLastError();
+  } else {
+#if !defined(USE_MACA)
+    const auto kernel =
+        gdn_decode_post_conv_mtp_kernel<StateT, ValueHeadsPerKeyHead,
+                                        SigmoidGate, SplitV>;
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeClusterDimension;
+    attribute.val.clusterDim = {1, 1, SplitV};
+    cudaLaunchConfig_t config{};
+    config.gridDim = grid;
+    config.blockDim = dim3(kThreads);
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    return cudaLaunchKernelEx(&config, kernel, args...);
+#else
+    return cudaErrorNotSupported;
+#endif
   }
 }
 
-template <typename StateT>
+template <typename StateT, int ValueHeadsPerKeyHead, bool SigmoidGate>
 void launch_gdn_decode_post_conv_mtp(
-    torch::Tensor const& mixed_qkv, torch::Tensor const& a_log,
-    torch::Tensor const& dt_bias,
-    torch::Tensor const& state_indices,
-    torch::Tensor const& cu_seqlens,
-    torch::Tensor const& num_accepted_tokens,
-    torch::Tensor& state, torch::Tensor const& norm_weight,
-    torch::Tensor& out, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    torch::stable::Tensor const& mixed_qkv, torch::stable::Tensor const& a_log,
+    torch::stable::Tensor const& dt_bias,
+    torch::stable::Tensor const& state_indices,
+    torch::stable::Tensor const& cu_seqlens,
+    torch::stable::Tensor const& num_accepted_tokens,
+    torch::stable::Tensor& state, torch::stable::Tensor const& norm_weight,
+    torch::stable::Tensor& out, const __nv_bfloat16* a, const __nv_bfloat16* b,
     const __nv_bfloat16* output_gate, int num_key_heads, int num_value_heads,
     double scale, double norm_eps, GdnDecodeStrides strides) {
-  using torch::ScalarType;
+  using torch::headeronly::ScalarType;
 
   const auto dt_bias_scalar_type = dt_bias.scalar_type();
   const int dt_bias_type =
@@ -389,23 +504,34 @@ void launch_gdn_decode_post_conv_mtp(
           ? kDtBiasFloat32
           : (dt_bias_scalar_type == ScalarType::BFloat16 ? kDtBiasBFloat16
                                                          : kDtBiasFloat16);
-  at::cuda::OptionalCUDAGuard const device_guard(mixed_qkv.device());
-  auto stream = at::cuda::getCurrentCUDAStream(mixed_qkv.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      mixed_qkv.get_device_index());
+  const cudaStream_t stream =
+      get_current_cuda_stream(mixed_qkv.get_device_index());
   const int num_requests = static_cast<int>(state_indices.size(0));
-  const dim3 grid(num_requests, num_value_heads);
-  gdn_decode_post_conv_mtp_kernel<StateT><<<grid, kThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()), a, b,
-      static_cast<const float*>(a_log.data_ptr()), dt_bias.data_ptr(),
-      static_cast<const int*>(state_indices.data_ptr()),
-      static_cast<const int*>(cu_seqlens.data_ptr()),
-      static_cast<const int*>(num_accepted_tokens.data_ptr()),
-      static_cast<StateT*>(state.data_ptr()), output_gate,
-      norm_weight.data_ptr(), static_cast<__nv_bfloat16*>(out.data_ptr()),
-      num_key_heads, num_value_heads, static_cast<int>(state_indices.size(1)),
-      dt_bias_type, norm_weight.scalar_type() == ScalarType::BFloat16,
-      static_cast<float>(scale), static_cast<float>(norm_eps), strides);
-  const cudaError_t error = cudaGetLastError();
-  TORCH_CHECK(error == cudaSuccess,
+  const int split_v = choose_split_v(num_requests * num_value_heads,
+                                     mixed_qkv.get_device_index());
+#define GDN_MTP_LAUNCH_ARGS                                                    \
+  static_cast<const __nv_bfloat16*>(mixed_qkv.const_data_ptr()), a, b,               \
+      static_cast<const float*>(a_log.const_data_ptr()), dt_bias.const_data_ptr(),         \
+      static_cast<const int*>(state_indices.const_data_ptr()),                       \
+      static_cast<const int*>(cu_seqlens.const_data_ptr()),                          \
+      static_cast<const int*>(num_accepted_tokens.const_data_ptr()),                 \
+      static_cast<StateT*>(state.mutable_data_ptr()), output_gate,                     \
+      norm_weight.const_data_ptr(), static_cast<__nv_bfloat16*>(out.mutable_data_ptr()),     \
+      num_key_heads, num_value_heads,                                          \
+      static_cast<int>(state_indices.size(1)), dt_bias_type,                   \
+      norm_weight.scalar_type() == ScalarType::BFloat16,                       \
+      static_cast<float>(scale), static_cast<float>(norm_eps), strides
+#define GDN_MTP_LAUNCH(SV)                                                      \
+  launch_split<StateT, ValueHeadsPerKeyHead, SigmoidGate, SV>(                  \
+      dim3(num_requests, num_value_heads, SV), stream, GDN_MTP_LAUNCH_ARGS)
+  const cudaError_t error = split_v == 4   ? GDN_MTP_LAUNCH(4)
+                            : split_v == 2 ? GDN_MTP_LAUNCH(2)
+                                           : GDN_MTP_LAUNCH(1);
+#undef GDN_MTP_LAUNCH
+#undef GDN_MTP_LAUNCH_ARGS
+  STD_TORCH_CHECK(error == cudaSuccess,
                   "GDN decode MTP post-conv kernel launch failed: ",
                   cudaGetErrorString(error));
 }
@@ -413,143 +539,180 @@ void launch_gdn_decode_post_conv_mtp(
 }  // namespace
 
 void fused_gdn_decode_post_conv_mtp(
-    torch::Tensor const& mixed_qkv, torch::Tensor const& a,
-    torch::Tensor const& b, torch::Tensor const& a_log,
-    torch::Tensor const& dt_bias,
-    torch::Tensor const& state_indices,
-    torch::Tensor const& cu_seqlens,
-    torch::Tensor const& num_accepted_tokens,
-    torch::Tensor& state, torch::Tensor const& output_gate,
-    torch::Tensor const& norm_weight, torch::Tensor& out,
-    double scale, double norm_eps) {
-  using torch::ScalarType;
+    torch::stable::Tensor const& mixed_qkv, torch::stable::Tensor const& a,
+    torch::stable::Tensor const& b, torch::stable::Tensor const& a_log,
+    torch::stable::Tensor const& dt_bias,
+    torch::stable::Tensor const& state_indices,
+    torch::stable::Tensor const& cu_seqlens,
+    torch::stable::Tensor const& num_accepted_tokens,
+    torch::stable::Tensor& state, torch::stable::Tensor const& output_gate,
+    torch::stable::Tensor const& norm_weight, torch::stable::Tensor& out,
+    double scale, double norm_eps, const std::string& output_gate_activation) {
+  DEBUG_TRACE_PARAMS(mixed_qkv, a, b, a_log, dt_bias, state_indices, cu_seqlens, num_accepted_tokens, state, output_gate, norm_weight, out, scale, norm_eps, output_gate_activation);
+  DEBUG_DUMP_PARAMS(mixed_qkv, a, b, a_log, dt_bias, state_indices, cu_seqlens, num_accepted_tokens, state, output_gate, norm_weight, out, scale, norm_eps, output_gate_activation);
+  using torch::headeronly::ScalarType;
 
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       mixed_qkv.is_cuda() && mixed_qkv.scalar_type() == ScalarType::BFloat16,
       "mixed_qkv must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(a.is_cuda() && a.scalar_type() == ScalarType::BFloat16,
+  STD_TORCH_CHECK(a.is_cuda() && a.scalar_type() == ScalarType::BFloat16,
                   "a must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(b.is_cuda() && b.scalar_type() == ScalarType::BFloat16,
+  STD_TORCH_CHECK(b.is_cuda() && b.scalar_type() == ScalarType::BFloat16,
                   "b must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(a_log.is_cuda() && a_log.scalar_type() == ScalarType::Float,
+  STD_TORCH_CHECK(a_log.is_cuda() && a_log.scalar_type() == ScalarType::Float,
                   "A_log must be a CUDA float32 tensor");
   const auto dt_bias_scalar_type = dt_bias.scalar_type();
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       dt_bias.is_cuda() && (dt_bias_scalar_type == ScalarType::Float ||
                             dt_bias_scalar_type == ScalarType::BFloat16 ||
                             dt_bias_scalar_type == ScalarType::Half),
       "dt_bias must be a CUDA float32, bfloat16, or float16 tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       state_indices.is_cuda() && state_indices.scalar_type() == ScalarType::Int,
       "state_indices must be a CUDA int32 tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       cu_seqlens.is_cuda() && cu_seqlens.scalar_type() == ScalarType::Int,
       "cu_seqlens must be a CUDA int32 tensor");
-  TORCH_CHECK(num_accepted_tokens.is_cuda() &&
+  STD_TORCH_CHECK(num_accepted_tokens.is_cuda() &&
                       num_accepted_tokens.scalar_type() == ScalarType::Int,
                   "num_accepted_tokens must be a CUDA int32 tensor");
   const auto state_scalar_type = state.scalar_type();
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       state.is_cuda() && (state_scalar_type == ScalarType::Float ||
                           state_scalar_type == ScalarType::BFloat16),
       "state must be a CUDA float32 or bfloat16 tensor");
-  TORCH_CHECK(output_gate.is_cuda() &&
+  STD_TORCH_CHECK(output_gate.is_cuda() &&
                       output_gate.scalar_type() == ScalarType::BFloat16,
                   "output_gate must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(norm_weight.is_cuda() &&
+  STD_TORCH_CHECK(norm_weight.is_cuda() &&
                       (norm_weight.scalar_type() == ScalarType::Float ||
                        norm_weight.scalar_type() == ScalarType::BFloat16),
                   "norm_weight must be a CUDA float32 or bfloat16 tensor");
-  TORCH_CHECK(out.is_cuda() && out.scalar_type() == ScalarType::BFloat16,
+  STD_TORCH_CHECK(out.is_cuda() && out.scalar_type() == ScalarType::BFloat16,
                   "out must be a CUDA bfloat16 tensor");
+  STD_TORCH_CHECK(
+      output_gate_activation == "silu" || output_gate_activation == "sigmoid",
+      "output_gate_activation must be 'silu' or 'sigmoid'");
 
-  TORCH_CHECK(mixed_qkv.dim() == 2,
+  STD_TORCH_CHECK(mixed_qkv.dim() == 2,
                   "mixed_qkv must have shape [L, 2 * H * 128 + HV * 128]");
   const int num_tokens = static_cast<int>(mixed_qkv.size(0));
-  TORCH_CHECK(num_tokens > 0,
+  STD_TORCH_CHECK(num_tokens > 0,
                   "GDN decode MTP fusion requires at least one token");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       state.dim() == 4 && state.size(2) == kDimV && state.size(3) == kDimK,
       "state must have shape [slots, HV, 128, 128]");
   const int num_value_heads = static_cast<int>(state.size(1));
   const int64_t key_width =
       mixed_qkv.size(1) - static_cast<int64_t>(num_value_heads) * kDimV;
-  TORCH_CHECK(key_width > 0 && key_width % (2 * kDimK) == 0,
+  STD_TORCH_CHECK(key_width > 0 && key_width % (2 * kDimK) == 0,
                   "mixed_qkv width is inconsistent with state");
   const int num_key_heads = static_cast<int>(key_width / (2 * kDimK));
-  TORCH_CHECK(num_value_heads == 8 * num_key_heads,
-                  "GDN decode MTP fusion requires HV/H=8");
+  const int value_heads_per_key_head = num_value_heads / num_key_heads;
+  STD_TORCH_CHECK(
+      num_value_heads % num_key_heads == 0 &&
+          ((value_heads_per_key_head >= 1 && value_heads_per_key_head <= 4) ||
+           value_heads_per_key_head == 8),
+      "GDN decode MTP fusion requires HV/H in {1, 2, 3, 4, 8}");
 
-  TORCH_CHECK(state_indices.dim() == 2 && state_indices.size(0) > 0 &&
+  STD_TORCH_CHECK(state_indices.dim() == 2 && state_indices.size(0) > 0 &&
                       state_indices.size(1) > 0 &&
                       state_indices.size(1) <= kMaxMtpTokens,
-                  "state_indices must have shape [N, S] with 1 <= S <= 8");
+                  "state_indices must have shape [N, S] with 1 <= S <= 9");
   const int num_requests = static_cast<int>(state_indices.size(0));
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       cu_seqlens.dim() == 1 && cu_seqlens.numel() == num_requests + 1,
       "cu_seqlens must have N + 1 elements");
-  TORCH_CHECK(num_accepted_tokens.dim() == 1 &&
+  STD_TORCH_CHECK(num_accepted_tokens.dim() == 1 &&
                       num_accepted_tokens.numel() == num_requests,
                   "num_accepted_tokens must have N elements");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       a.dim() == 2 && a.size(0) == num_tokens && a.size(1) == num_value_heads,
       "a must have shape [L, HV]");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       b.dim() == 2 && b.size(0) == num_tokens && b.size(1) == num_value_heads,
       "b must have shape [L, HV]");
-  TORCH_CHECK(a_log.is_contiguous() && a_log.numel() == num_value_heads,
+  STD_TORCH_CHECK(a_log.is_contiguous() && a_log.numel() == num_value_heads,
                   "A_log must be contiguous with HV elements");
-  TORCH_CHECK(dt_bias.is_contiguous() && dt_bias.numel() == num_value_heads,
+  STD_TORCH_CHECK(dt_bias.is_contiguous() && dt_bias.numel() == num_value_heads,
                   "dt_bias must be contiguous with HV elements");
-  TORCH_CHECK(state_indices.is_contiguous(),
+  STD_TORCH_CHECK(state_indices.is_contiguous(),
                   "state_indices must be contiguous");
-  TORCH_CHECK(cu_seqlens.is_contiguous(), "cu_seqlens must be contiguous");
-  TORCH_CHECK(num_accepted_tokens.is_contiguous(),
+  STD_TORCH_CHECK(cu_seqlens.is_contiguous(), "cu_seqlens must be contiguous");
+  STD_TORCH_CHECK(num_accepted_tokens.is_contiguous(),
                   "num_accepted_tokens must be contiguous");
-  TORCH_CHECK(output_gate.dim() == 3 && output_gate.size(0) == num_tokens &&
+  STD_TORCH_CHECK(output_gate.dim() == 3 && output_gate.size(0) == num_tokens &&
                       output_gate.size(1) == num_value_heads &&
                       output_gate.size(2) == kDimV,
                   "output_gate must have shape [L, HV, 128]");
-  TORCH_CHECK(norm_weight.is_contiguous() && norm_weight.numel() == kDimV,
+  STD_TORCH_CHECK(norm_weight.is_contiguous() && norm_weight.numel() == kDimV,
                   "norm_weight must be contiguous with 128 elements");
-  TORCH_CHECK(out.dim() == 3 && out.size(0) == num_tokens &&
+  STD_TORCH_CHECK(out.dim() == 3 && out.size(0) == num_tokens &&
                       out.size(1) == num_value_heads && out.size(2) == kDimV,
                   "out must have shape [L, HV, 128]");
-  TORCH_CHECK(mixed_qkv.stride(1) == 1,
+  STD_TORCH_CHECK(mixed_qkv.stride(1) == 1,
                   "mixed_qkv channels must be contiguous");
-  TORCH_CHECK(a.stride(1) == 1 && b.stride(1) == 1,
+  STD_TORCH_CHECK(a.stride(1) == 1 && b.stride(1) == 1,
                   "a and b heads must be contiguous");
-  TORCH_CHECK(state.stride(0) >= num_value_heads * kDimV * kDimK &&
+  STD_TORCH_CHECK(state.stride(0) >= num_value_heads * kDimV * kDimK &&
                       state.stride(1) == kDimV * kDimK &&
                       state.stride(2) == kDimK && state.stride(3) == 1,
                   "state must have contiguous [HV, 128, 128] slot contents");
   const int state_elements_per_copy =
       state_scalar_type == ScalarType::Float ? 4 : 8;
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(state.data_ptr()) % 16 == 0 &&
+  STD_TORCH_CHECK(reinterpret_cast<uintptr_t>(state.const_data_ptr()) % 16 == 0 &&
                       state.stride(0) % state_elements_per_copy == 0,
                   "state slots must preserve 16-byte alignment");
-  TORCH_CHECK(output_gate.stride(2) == 1 && output_gate.stride(1) == kDimV,
+  STD_TORCH_CHECK(output_gate.stride(2) == 1 && output_gate.stride(1) == kDimV,
                   "output_gate head rows must be contiguous");
-  TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
-  TORCH_CHECK(norm_eps >= 0.0, "norm_eps must be non-negative");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  STD_TORCH_CHECK(norm_eps >= 0.0, "norm_eps must be non-negative");
 
   const GdnDecodeStrides strides{mixed_qkv.stride(0), a.stride(0), b.stride(0),
                                  output_gate.stride(0), state.stride(0)};
-  const auto* a_ptr = static_cast<const __nv_bfloat16*>(a.data_ptr());
-  const auto* b_ptr = static_cast<const __nv_bfloat16*>(b.data_ptr());
+  const auto* a_ptr = static_cast<const __nv_bfloat16*>(a.const_data_ptr());
+  const auto* b_ptr = static_cast<const __nv_bfloat16*>(b.const_data_ptr());
   const auto* output_gate_ptr =
-      static_cast<const __nv_bfloat16*>(output_gate.data_ptr());
-  if (state_scalar_type == ScalarType::Float) {
-    launch_gdn_decode_post_conv_mtp<float>(
+      static_cast<const __nv_bfloat16*>(output_gate.const_data_ptr());
+  const auto launch = [&]<typename StateT, int ValueHeadsPerKeyHead,
+                          bool SigmoidGate>() {
+    launch_gdn_decode_post_conv_mtp<StateT, ValueHeadsPerKeyHead, SigmoidGate>(
         mixed_qkv, a_log, dt_bias, state_indices, cu_seqlens,
         num_accepted_tokens, state, norm_weight, out, a_ptr, b_ptr,
         output_gate_ptr, num_key_heads, num_value_heads, scale, norm_eps,
         strides);
-  } else {
-    launch_gdn_decode_post_conv_mtp<__nv_bfloat16>(
-        mixed_qkv, a_log, dt_bias, state_indices, cu_seqlens,
-        num_accepted_tokens, state, norm_weight, out, a_ptr, b_ptr,
-        output_gate_ptr, num_key_heads, num_value_heads, scale, norm_eps,
-        strides);
+  };
+  const auto dispatch_state_type = [&]<int ValueHeadsPerKeyHead>() {
+    if (state_scalar_type == ScalarType::Float) {
+      if (output_gate_activation == "sigmoid") {
+        launch.template operator()<float, ValueHeadsPerKeyHead, true>();
+      } else {
+        launch.template operator()<float, ValueHeadsPerKeyHead, false>();
+      }
+    } else {
+      if (output_gate_activation == "sigmoid") {
+        launch.template operator()<__nv_bfloat16, ValueHeadsPerKeyHead, true>();
+      } else {
+        launch
+            .template operator()<__nv_bfloat16, ValueHeadsPerKeyHead, false>();
+      }
+    }
+  };
+  switch (value_heads_per_key_head) {
+    case 1:
+      dispatch_state_type.template operator()<1>();
+      break;
+    case 2:
+      dispatch_state_type.template operator()<2>();
+      break;
+    case 3:
+      dispatch_state_type.template operator()<3>();
+      break;
+    case 4:
+      dispatch_state_type.template operator()<4>();
+      break;
+    default:
+      dispatch_state_type.template operator()<8>();
+      break;
   }
 }

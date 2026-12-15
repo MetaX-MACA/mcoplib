@@ -19,10 +19,10 @@
  */
 
 #include <cstdint>
+#include "../torch_utils.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <torch/all.h>
 
 // Convert 8 bfloat16 values from a uint4 to float array - optimized conversion
 template <int VPT>
@@ -186,7 +186,7 @@ void invokeRouterGemmFloatOutput(
       mat_b);
 
 
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       err == cudaSuccess,
       "cudaLaunchKernelEx failed: ",
       cudaGetErrorString(err));

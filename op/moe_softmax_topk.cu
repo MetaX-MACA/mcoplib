@@ -35,7 +35,7 @@ void topkGatingSoftmaxLauncherHelper(const scalar_t* input, const bool* finished
     const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
 
     dim3 block_dim(WARP_SIZE, WARPS_PER_TB);
-    mc_moe_softmax_topk::topkGatingSoftmax<scalar_t, VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG><<<num_blocks, block_dim, sizeof(scalar_t) * k * WARPS_PER_TB, stream>>>(
+    mc_moe_softmax_topk::topkGatingSoftmax<scalar_t, VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG><<<num_blocks, block_dim, sizeof(scalar_t) * k * WARPS_PER_TB * ROWS_PER_WARP, stream>>>(
         input, finished, output, num_rows, indices, k, start_expert, end_expert);
 }
 
@@ -59,7 +59,7 @@ void topkDecodeGatingSoftmaxLauncherHelper(const scalar_t* input, const bool* fi
         const int num_blocks = (num_warps + WARPS_PER_TB - 1) / WARPS_PER_TB;
 
         dim3 block_dim(WARP_SIZE, WARPS_PER_TB);
-        mc_moe_softmax_topk::topkGatingSoftmax<scalar_t, VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG><<<num_blocks, block_dim, 0, stream>>>(
+        mc_moe_softmax_topk::topkGatingSoftmax<scalar_t, VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG><<<num_blocks, block_dim, sizeof(scalar_t) * k * WARPS_PER_TB * ROWS_PER_WARP, stream>>>(
             input, finished, output, num_rows, indices, k, start_expert, end_expert);
     }
 }

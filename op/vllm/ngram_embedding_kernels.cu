@@ -1,3 +1,9 @@
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
 // N-gram embedding index kernel for LongCat-Flash (n-gram embedding variant).
 //
 // Adapted from SGLang:
@@ -9,10 +15,10 @@
 // where a negative entry marks an ignored token (e.g. an EOS boundary).
 
 #include "torch_utils.h"
-#include <torch/all.h>
 #include "ops.h"
-#include <c10/cuda/CUDAGuard.h>
 #include <cstdint>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm::ngram_embedding {
 
@@ -67,20 +73,22 @@ __global__ void ComputeNGramIdsKernel(
 }  // namespace vllm::ngram_embedding
 
 void ngram_compute_n_gram_ids(
-    int64_t ne_n, int64_t ne_k, torch::Tensor& ne_weights,
-    torch::Tensor& ne_mods,
-    torch::Tensor& exclusive_ne_embedder_size_sums,
-    torch::Tensor& exclusive_req_len_sums,
-    torch::Tensor& ne_token_table, torch::Tensor& row_indices,
-    torch::Tensor& column_starts, torch::Tensor& n_gram_ids) {
+    int64_t ne_n, int64_t ne_k, torch::stable::Tensor& ne_weights,
+    torch::stable::Tensor& ne_mods,
+    torch::stable::Tensor& exclusive_ne_embedder_size_sums,
+    torch::stable::Tensor& exclusive_req_len_sums,
+    torch::stable::Tensor& ne_token_table, torch::stable::Tensor& row_indices,
+    torch::stable::Tensor& column_starts, torch::stable::Tensor& n_gram_ids) {
+  DEBUG_TRACE_PARAMS(ne_n, ne_k, ne_weights, ne_mods, exclusive_ne_embedder_size_sums, exclusive_req_len_sums, ne_token_table, row_indices, column_starts, n_gram_ids);
+  DEBUG_DUMP_PARAMS(ne_n, ne_k, ne_weights, ne_mods, exclusive_ne_embedder_size_sums, exclusive_req_len_sums, ne_token_table, row_indices, column_starts, n_gram_ids);
   const int batch_size = static_cast<int>(exclusive_req_len_sums.size(0) - 1);
   const int max_context_len = static_cast<int>(ne_token_table.size(1));
   const int num_configs = (static_cast<int>(ne_n) - 1) * static_cast<int>(ne_k);
   const int grid_size = num_configs * batch_size;
   if (grid_size <= 0) return;
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(ne_weights));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(ne_weights.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
   vllm::ngram_embedding::ComputeNGramIdsKernel<<<
       grid_size, vllm::ngram_embedding::kBlockThreads, 0, stream>>>(
       batch_size, static_cast<int>(ne_n), static_cast<int>(ne_k),

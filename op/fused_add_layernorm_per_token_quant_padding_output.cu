@@ -361,8 +361,9 @@ __global__ void add_rms_norm_dynamic_per_token_quant_padding_output_kernel(
             scalar_t const w = weight[i];
             float token_scale_ = 1.0f / s_token_scale;
             float tmp = x * s_rms;
-            out_rms[block_idx * hidden_size + i] = static_cast<scalar_t>(tmp);
-            scalar_out_t dst = ScaledQuant<scalar_out_t, true>::quant_fn(static_cast<scalar_t>(tmp) * w, token_scale_);
+            scalar_t weighted = static_cast<scalar_t>(tmp) * w;
+            out_rms[token_offset + i] = weighted;
+            scalar_out_t dst = ScaledQuant<scalar_out_t, true>::quant_fn(weighted, token_scale_);
             out[block_idx * pad_size * 2 + i] = dst;
             output_quant_int8[block_idx * hidden_size + i] = dst;
         }

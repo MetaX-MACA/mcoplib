@@ -399,3 +399,177 @@ def test_reshape_and_cache_flash_api():
 
     assert torch.isfinite(key_cache).all()
     assert torch.isfinite(value_cache).all()
+
+@pytest.mark.parametrize("num_tokens", [511, 512, 513, 519, 8192])
+@pytest.mark.parametrize("kv_dtype", ["fp8", "fp8_e4m3"])
+def test_reshape_and_cache_flash_fp8_prefill_bits(num_tokens, kv_dtype):
+    """Exercise packed-path dispatch/tile tails with all BF16 bit patterns.
+
+    Power-of-two scales make the independent CPU reference exact. NaNs follow
+    the kernel's fmin/fmax clamp convention. Check full caches, including padding
+    and unused slots, by bytes instead of floating-point tolerances.
+    """
+    dim, block = 192, 16
+    num_blocks = (2 * num_tokens + block - 1) // block
+    shape = (num_blocks, block, 1, dim)
+    bits = torch.arange(num_tokens * dim, dtype=torch.int32).remainder(65536)
+    key_cpu = bits.to(torch.int16).view(torch.bfloat16).reshape(num_tokens, 1, dim)
+    value_cpu = key_cpu.flip(0).contiguous()
+    key, value = key_cpu.cuda(), value_cpu.cuda()
+    generator = torch.Generator().manual_seed(20261116)
+    slots_cpu = torch.randperm(num_blocks * block, generator=generator)[:num_tokens]
+    slots_cpu[::8] = -1
+    slots = slots_cpu.cuda()
+    caches = [torch.empty(shape, device='cuda', dtype=torch.float8_e4m3fn,
+                          memory_format=torch.contiguous_format) for _ in range(2)]
+    for cache in caches:
+        cache.view(torch.uint8).fill_(165)
+    scales = [torch.tensor([s], dtype=torch.float32, device='cuda') for s in (.5, 2.)]
+    _reshape_and_cache_flash(key, value, *caches, slots, kv_dtype, *scales)
+    valid = slots_cpu >= 0
+    for source, cache, scale in zip((key_cpu, value_cpu), caches, (.5, 2.)):
+        ref = torch.full(shape, 165, dtype=torch.uint8)
+        values = (source.float() / scale).nan_to_num(nan=-448., posinf=448., neginf=-448.)
+        quantized = values.clamp(-448., 448.).to(torch.float8_e4m3fn).view(torch.uint8)
+        ref.reshape(-1, dim)[slots_cpu[valid]] = quantized.reshape(num_tokens, dim)[valid]
+        actual = cache.view(torch.uint8).cpu()
+        assert torch.equal(actual, ref), f"different bytes: {(actual != ref).sum().item()}"
+
+
+@pytest.mark.parametrize("num_tokens", [511, 512, 513])
+def test_reshape_and_cache_flash_e5m2_writes_e5m2_codes(num_tokens):
+    """The fp8_e5m2 entry must write e5m2 codes, not the e4m3 path's bytes.
+
+    Same packed-path coverage as the e4m3 test above, but the expected bytes
+    come from the e5m2 codebook (5-bit exponent, finite range +-57344).  A
+    kernel that reused its e4m3 conversion would decode to different values.
+    """
+    dim, block = 192, 16
+    num_blocks = (2 * num_tokens + block - 1) // block
+    shape = (num_blocks, block, 1, dim)
+    bits = torch.arange(num_tokens * dim, dtype=torch.int32).remainder(65536)
+    key_cpu = bits.to(torch.int16).view(torch.bfloat16).reshape(num_tokens, 1, dim)
+    value_cpu = key_cpu.flip(0).contiguous()
+    key, value = key_cpu.cuda(), value_cpu.cuda()
+    generator = torch.Generator().manual_seed(20261210)
+    slots_cpu = torch.randperm(num_blocks * block, generator=generator)[:num_tokens]
+    slots_cpu[::8] = -1
+    slots = slots_cpu.cuda()
+    caches = [torch.empty(shape, device='cuda', dtype=torch.float8_e5m2,
+                          memory_format=torch.contiguous_format) for _ in range(2)]
+    for cache in caches:
+        cache.view(torch.uint8).fill_(165)
+    scales = [torch.tensor([s], dtype=torch.float32, device='cuda') for s in (.5, 2.)]
+    _reshape_and_cache_flash(key, value, *caches, slots, "fp8_e5m2", *scales)
+    valid = slots_cpu >= 0
+    for source, cache, scale in zip((key_cpu, value_cpu), caches, (.5, 2.)):
+        ref = torch.full(shape, 165, dtype=torch.uint8)
+        values = source.float() / scale
+        values = torch.nan_to_num(values, nan=-57344., posinf=57344., neginf=-57344.)
+        quantized = values.clamp(-57344., 57344.).to(torch.float8_e5m2).view(torch.uint8)
+        ref.reshape(-1, dim)[slots_cpu[valid]] = quantized.reshape(num_tokens, dim)[valid]
+        actual = cache.view(torch.uint8).cpu()
+        assert torch.equal(actual, ref), f"different bytes: {(actual != ref).sum().item()}"
+
+
+# ============================================================
+# vLLM 0.34: asymmetric K/V head widths
+# (value.size(2) != key.size(2)). V must be a view of a buffer with the
+# same block/page/head strides as K's cache.
+# ============================================================
+def _e4m3_decode(codes):
+    codes = codes.to(torch.int32)
+    exponent = (codes >> 3) & 0xF
+    mantissa = (codes & 0x7).to(torch.float32)
+    value = torch.where(
+        exponent == 0,
+        mantissa * 2.0**-9,
+        (1.0 + mantissa / 8.0) * torch.pow(2.0, exponent.to(torch.float32) - 7.0),
+    )
+    value = torch.where((codes & 0x80) != 0, -value, value)
+    value[(codes & 0x7F) == 0x7F] = float("nan")
+    return value
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("head_size,v_head_size", [(128, 64), (64, 32), (128, 96)])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_reshape_and_cache_flash_asymmetric(dtype, head_size, v_head_size):
+    torch.manual_seed(11)
+    device = "cuda"
+    num_tokens, num_heads, block_size, num_blocks = 9, 3, 16, 2
+    key = torch.randn(num_tokens, num_heads, head_size, dtype=dtype,
+                      device=device)
+    value = torch.randn(num_tokens, num_heads, v_head_size, dtype=dtype,
+                        device=device)
+    key_cache = torch.zeros(num_blocks, block_size, num_heads, head_size,
+                            dtype=dtype, device=device)
+    # Same block/page/head strides as K's cache.
+    vbuf = torch.zeros(num_blocks, block_size, num_heads, head_size,
+                       dtype=dtype, device=device)
+    value_cache = vbuf[..., :v_head_size]
+    slots = torch.randperm(num_blocks * block_size,
+                           device=device)[:num_tokens].to(torch.int64)
+    k_scale = torch.tensor(0.75, dtype=torch.float32, device=device)
+    v_scale = torch.tensor(1.25, dtype=torch.float32, device=device)
+
+    torch.ops._C_cache_ops.reshape_and_cache_flash(
+        key, value, key_cache, vbuf, slots, "auto", k_scale, v_scale)
+    torch.cuda.synchronize()
+
+    kref = torch.zeros_like(key_cache)
+    vref = torch.zeros_like(vbuf)
+    for t in range(num_tokens):
+        b, o = int(slots[t]) // block_size, int(slots[t]) % block_size
+        kref[b, o] = key[t]
+        vref[b, o, :, :v_head_size] = value[t]
+    assert torch.equal(key_cache, kref)
+    assert torch.equal(vbuf[..., :v_head_size], vref[..., :v_head_size])
+
+
+@pytest.mark.parametrize("per_head_scale", [False, True])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_reshape_and_cache_flash_asymmetric_fp8(per_head_scale):
+    torch.manual_seed(12)
+    device = "cuda"
+    num_tokens, num_heads, block_size, num_blocks = 7, 4, 16, 2
+    head_size, v_head_size = 128, 64
+    dtype = torch.bfloat16
+    key = torch.randn(num_tokens, num_heads, head_size, dtype=dtype,
+                      device=device)
+    value = torch.randn(num_tokens, num_heads, v_head_size, dtype=dtype,
+                        device=device)
+    key_cache = torch.zeros(num_blocks, block_size, num_heads, head_size,
+                            dtype=torch.uint8, device=device)
+    vbuf = torch.zeros(num_blocks, block_size, num_heads, head_size,
+                       dtype=torch.uint8, device=device)
+    value_cache = vbuf[..., :v_head_size]
+    slots = torch.randperm(num_blocks * block_size,
+                           device=device)[:num_tokens].to(torch.int64)
+    if per_head_scale:
+        k_scale = torch.rand(num_heads, device=device) + 0.5
+        v_scale = torch.rand(num_heads, device=device) + 0.5
+    else:
+        k_scale = torch.tensor(0.75, device=device)
+        v_scale = torch.tensor(1.25, device=device)
+
+    torch.ops._C_cache_ops.reshape_and_cache_flash(
+        key, value, key_cache, vbuf, slots, "fp8", k_scale, v_scale)
+    torch.cuda.synchronize()
+
+    dec = _e4m3_decode
+    for t in range(num_tokens):
+        b, o = int(slots[t]) // block_size, int(slots[t]) % block_size
+        for h in range(num_heads):
+            ks = float(k_scale[h] if per_head_scale else k_scale)
+            vs = float(v_scale[h] if per_head_scale else v_scale)
+            got_k = dec(key_cache[b, o, h].long()) * ks
+            exp_k = key[t, h].float()
+            got_v = dec(vbuf[b, o, h, :v_head_size].long()) * vs
+            exp_v = value[t, h].float()
+            tol_k = exp_k.abs() * 2**-4 + 2**-10 * abs(ks) + 1e-6
+            tol_v = exp_v.abs() * 2**-4 + 2**-10 * abs(vs) + 1e-6
+            assert bool(((got_k - exp_k).abs() <= tol_k).all()), (
+                f"token {t} head {h} K fp8 mismatch")
+            assert bool(((got_v - exp_v).abs() <= tol_v).all()), (
+                f"token {t} head {h} V fp8 mismatch")

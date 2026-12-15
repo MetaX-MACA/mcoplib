@@ -162,9 +162,9 @@ __global__ void rms_norm_dynamic_per_token_quant_opt_kernel_(
   __shared__ float s_token_scale;
   if (threadIdx.x == 0) {
     s_rms = rsqrtf(ss / hidden_size + var_epsilon);
-    float* out_scale_ptr = reinterpret_cast<float*>(&out[token_offset]);
-    float scale = block_absmax_val_maybe * s_rms;
-    scale = max(scale / qmax, min_scaling_factor);
+    float normalized_absmax = block_absmax_val_maybe * s_rms;
+    if (scale_ub) normalized_absmax = fminf(normalized_absmax, *scale_ub);
+    float scale = max(normalized_absmax / qmax, min_scaling_factor);
     s_token_scale = 1.0f / scale;
     scales[blockIdx.x] = scale;
   }

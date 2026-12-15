@@ -1,3 +1,7 @@
+#include <torch/csrc/stable/tensor.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/headeronly/util/Exception.h>
+#include "torch_utils.h"
 /*
  * Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
  *
@@ -14,18 +18,17 @@
  * limitations under the License.
  */
 
-#include <torch/all.h>
 
-// void scaled_fp4_quant(torch::Tensor& output, torch::Tensor const& input,
-//                       torch::Tensor& output_sf, torch::Tensor const& input_sf) {
-//   TORCH_CHECK_NOT_IMPLEMENTED(false, "No compiled nvfp4 quantization kernel");
+// void scaled_fp4_quant(torch::stable::Tensor& output, torch::stable::Tensor const& input,
+//                       torch::stable::Tensor& output_sf, torch::stable::Tensor const& input_sf) {
+//   STD_TORCH_CHECK_NOT_IMPLEMENTED(false, "No compiled nvfp4 quantization kernel");
 // }
 
 void scaled_fp4_experts_quant(
-    torch::Tensor& output, torch::Tensor& output_scale,
-    torch::Tensor const& input, torch::Tensor const& input_global_scale,
-    torch::Tensor const& input_offset_by_experts,
-    torch::Tensor const& output_scale_offset_by_experts) {
-  TORCH_CHECK_NOT_IMPLEMENTED(false,
+    torch::stable::Tensor& output, torch::stable::Tensor& output_scale,
+    torch::stable::Tensor const& input, torch::stable::Tensor const& input_global_scale,
+    torch::stable::Tensor const& input_offset_by_experts,
+    torch::stable::Tensor const& output_scale_offset_by_experts) {
+  STD_TORCH_CHECK_NOT_IMPLEMENTED(false,
                               "No compiled nvfp4 experts quantization kernel");
 }

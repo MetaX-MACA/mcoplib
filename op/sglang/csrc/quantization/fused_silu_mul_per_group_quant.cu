@@ -22,6 +22,9 @@
   #define MAYBE_HOST_DEVICE
 #endif
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 namespace vllm {
 static constexpr int kSiluMulGroupSize = 128;
@@ -563,6 +566,8 @@ void fused_silu_mul_per_group_quant(
     const torch::Tensor& input,
     c10::optional<double> _swiglu_limit,
     bool trans_scale) {
+  DEBUG_TRACE_PARAMS(out, scales, input, _swiglu_limit, trans_scale);
+  DEBUG_DUMP_PARAMS(out, scales, input, _swiglu_limit, trans_scale);
   TORCH_CHECK(input.is_cuda(), "input must be a CUDA tensor");
   TORCH_CHECK(out.is_cuda(), "out must be a CUDA tensor");
   TORCH_CHECK(scales.is_cuda(), "scales must be a CUDA tensor");

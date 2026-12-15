@@ -4,6 +4,7 @@ Tests both scenarios: with residual and without residual.
 Tests hidden_size: 7168, 5120, 6144, 4096.
 """
 
+import pytest
 import torch
 import torch.nn.functional as F
 import math
@@ -303,5 +304,19 @@ def run_all_tests():
     return all_passed
 
 
+
+@pytest.mark.parametrize("has_residual", [False, True])
+def test_generic_path_out_rms_includes_weight_regression(has_residual):
+    x = torch.ones((3, 7680), dtype=torch.bfloat16, device="cuda")
+    residual = torch.ones_like(x) if has_residual else None
+    weight = (torch.arange(7680, device="cuda") % 2 + 1).to(torch.bfloat16)
+    xr = x.float() + (residual.float() if residual is not None else 0)
+    ref = (xr * torch.rsqrt(xr.square().mean(-1, keepdim=True) + 1e-6) * weight.float()).to(torch.bfloat16)
+    pad = torch.empty((3, 15360), device="cuda", dtype=torch.int8)
+    out_rms = torch.empty_like(x); quant = torch.empty_like(x, dtype=torch.int8)
+    scales = torch.empty((3,), device="cuda")
+    fused_add_rms_norm_dynamic_per_token_quant_padding_output(
+        pad, out_rms, quant, scales, x, residual, weight, 7680, 1e-6)
+    torch.testing.assert_close(out_rms, ref, rtol=0, atol=0)
 if __name__ == "__main__":
     run_all_tests()

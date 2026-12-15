@@ -18,10 +18,6 @@
  * limitations under the License.
  */
 
-#include <torch/all.h>
-#include <ATen/ATen.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <ATen/cuda/CUDAContext.h>
 
 #include "../torch_utils.h"
 #include "core/registration.h"
@@ -30,6 +26,8 @@
 #include <cuda_runtime.h>
 
 #include <stdexcept>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -112,58 +110,60 @@ struct LoopUnroller<kEnd, kEnd, kNumExperts, kHiddenDim> {
 };
 
 void dsv3_router_gemm(
-    torch::Tensor& output,       // [num_tokens, num_experts]
-    torch::Tensor const& mat_a,  // [num_tokens, hidden_dim]
-    torch::Tensor const& mat_b   // [num_experts, hidden_dim]
+    torch::stable::Tensor& output,       // [num_tokens, num_experts]
+    torch::stable::Tensor const& mat_a,  // [num_tokens, hidden_dim]
+    torch::stable::Tensor const& mat_b   // [num_experts, hidden_dim]
 ) {
-  TORCH_CHECK(output.dim() == 2 && mat_a.dim() == 2 && mat_b.dim() == 2);
+  DEBUG_TRACE_PARAMS(output, mat_a, mat_b);
+  DEBUG_DUMP_PARAMS(output, mat_a, mat_b);
+  STD_TORCH_CHECK(output.dim() == 2 && mat_a.dim() == 2 && mat_b.dim() == 2);
 
   const int num_tokens = mat_a.size(0);
   const int num_experts = mat_b.size(0);
   const int hidden_dim = mat_a.size(1);
 
-  TORCH_CHECK(mat_a.size(1) == mat_b.size(1),
+  STD_TORCH_CHECK(mat_a.size(1) == mat_b.size(1),
                   "mat_a and mat_b must have the same hidden_dim");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       hidden_dim == DEFAULT_HIDDEN_DIM || hidden_dim == GLM_5_HIDDEN_DIM,
       "Expected hidden_dim=", DEFAULT_HIDDEN_DIM,
       " or hidden_dim=", GLM_5_HIDDEN_DIM, ", but got hidden_dim=", hidden_dim);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       num_experts == DEFAULT_NUM_EXPERTS || num_experts == KIMI_K2_NUM_EXPERTS,
       "Expected num_experts=", DEFAULT_NUM_EXPERTS,
       " or num_experts=", KIMI_K2_NUM_EXPERTS,
       ", but got num_experts=", num_experts);
   // KIMI_K2_NUM_EXPERTS is only instantiated for the default hidden_dim.
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       hidden_dim == DEFAULT_HIDDEN_DIM || num_experts == DEFAULT_NUM_EXPERTS,
       "hidden_dim=", GLM_5_HIDDEN_DIM,
       " only supports num_experts=", DEFAULT_NUM_EXPERTS,
       ", but got num_experts=", num_experts);
-  TORCH_CHECK(num_tokens >= 1 && num_tokens <= 16,
+  STD_TORCH_CHECK(num_tokens >= 1 && num_tokens <= 16,
                   "currently num_tokens must be less than or equal to 16 for "
                   "router_gemm");
-  TORCH_CHECK(
-      mat_a.scalar_type() == torch::ScalarType::BFloat16,
+  STD_TORCH_CHECK(
+      mat_a.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "mat_a must be bf16");
-  TORCH_CHECK(
-      mat_b.scalar_type() == torch::ScalarType::BFloat16,
+  STD_TORCH_CHECK(
+      mat_b.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "mat_b must be bf16");
-  TORCH_CHECK(
-      output.scalar_type() == torch::ScalarType::Float ||
-          output.scalar_type() == torch::ScalarType::BFloat16,
+  STD_TORCH_CHECK(
+      output.scalar_type() == torch::headeronly::ScalarType::Float ||
+          output.scalar_type() == torch::headeronly::ScalarType::BFloat16,
       "output must be float32 or bf16");
 
-  const at::cuda::CUDAGuard device_guard(mat_a.device());
+  const OptionalStableDeviceGuard device_guard(mat_a.device());
   const int sm = getSMVersion();
 
-  auto stream = at::cuda::getCurrentCUDAStream(mat_a.get_device());
+  auto stream = get_current_cuda_stream(mat_a.get_device_index());
 
   __nv_bfloat16 const* a_ptr =
-      reinterpret_cast<__nv_bfloat16 const*>(mat_a.data_ptr());
+      reinterpret_cast<__nv_bfloat16 const*>(mat_a.mutable_data_ptr());
   __nv_bfloat16 const* b_ptr =
-      reinterpret_cast<__nv_bfloat16 const*>(mat_b.data_ptr());
+      reinterpret_cast<__nv_bfloat16 const*>(mat_b.mutable_data_ptr());
 
-  if (output.scalar_type() == torch::ScalarType::Float) {
+  if (output.scalar_type() == torch::headeronly::ScalarType::Float) {
     float* out_ptr = reinterpret_cast<float*>(output.mutable_data_ptr());
     if (hidden_dim == DEFAULT_HIDDEN_DIM) {
       if (num_experts == DEFAULT_NUM_EXPERTS) {
@@ -182,7 +182,7 @@ void dsv3_router_gemm(
                    GLM_5_HIDDEN_DIM>::unroll_float_output(num_tokens, out_ptr,
                                                           a_ptr, b_ptr, stream);
     }
-  } else if (output.scalar_type() == torch::ScalarType::BFloat16) {
+  } else if (output.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
     __nv_bfloat16* out_ptr =
         reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr());
     if (hidden_dim == DEFAULT_HIDDEN_DIM) {
@@ -205,7 +205,7 @@ void dsv3_router_gemm(
   }
 }
 
-TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, m) {
-    m.impl("dsv3_router_gemm", &dsv3_router_gemm);
+STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, m) {
+    m.impl("dsv3_router_gemm", TORCH_BOX(&dsv3_router_gemm));
 }
 

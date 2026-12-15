@@ -1,0 +1,12 @@
+{
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "q_len": [1, 6, 16, 64, 128, 256, 512, 1024, 2048, 4096],
+    "num_heads": 64,
+    "head_dim": 512,
+    "kv_len": [3072, 64512],
+    "topk": 2112,
+    "sm_scale": 0.0625,
+    "valid_count": 2112,
+    "dtype": "bfloat16",
+    "samples": 100
+}

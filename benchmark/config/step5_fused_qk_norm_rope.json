@@ -1,0 +1,13 @@
+{
+    "device_id": 0,
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "num_tokens": [1, 128, 1024, 4096, 8192],
+    "num_q_heads": 32,
+    "num_kv_heads": 8,
+    "head_dim": 128,
+    "rotary_pairs": 32,
+    "eps": 1e-5,
+    "norm_weight_bias": 1.0,
+    "dtype": ["bfloat16"],
+    "samples": 100
+}

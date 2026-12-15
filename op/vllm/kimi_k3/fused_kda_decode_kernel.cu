@@ -1,3 +1,9 @@
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
 /*
  * Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
  */
@@ -10,10 +16,8 @@
 
 #include "../torch_utils.h"
 #include "../cuda_compat.h"
-#include <torch/all.h>
-
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -269,15 +273,16 @@ __device__ __forceinline__ Sum2 block_reduce_sum2_active_for(float x, float y,
   return {scratch[0], scratch[1]};
 }
 
-template <bool kApplyOnorm, bool kUseStaticDecodeLayout = false,
-          int kFixedHeads = 0, int kFixedValueHeads = 0,
-          bool kUseHeadGrid = false, bool kAccumulateOnormSumsq = false,
-          bool kUseActiveQkReduction = false, bool kUseCacheGlobalStore = false,
-          bool kComputeOutputBeforeStore = false, bool kSkipWarpSync = false,
-          bool kPreloadOnormParams = false,
-          bool kPrefetchNextStateChunk = false,
-          bool kUseActiveOnormReduction = false, bool kUpdateConvState = false,
-          bool kUseLowerBound = false, bool kApplyBetaSigmoid = true>
+template <
+    bool kApplyOnorm, bool kUseStaticDecodeLayout = false, int kFixedHeads = 0,
+    int kFixedValueHeads = 0, bool kUseHeadGrid = false,
+    bool kAccumulateOnormSumsq = false, bool kUseActiveQkReduction = false,
+    bool kUseCacheGlobalStore = false, bool kComputeOutputBeforeStore = false,
+    bool kSkipWarpSync = false, bool kPreloadOnormParams = false,
+    bool kPrefetchNextStateChunk = false, bool kUseActiveOnormReduction = false,
+    bool kUpdateConvState = false, bool kUseLowerBound = false,
+    bool kApplyBetaSigmoid = true, int kConvStateChannelStride = 1,
+    int kConvStateTapStride = 3 * kFixedHeads * kDimK>
 __global__
 __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
     const __nv_bfloat16* __restrict__ x_q,
@@ -337,7 +342,6 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
   }
 
   constexpr int kLocalDim = kFixedHeads * kDimK;
-  constexpr int kPackedDim = 3 * kLocalDim;
   const int hk_off = i_h * kDimK;
   const int hv_off = i_hv * kDimV;
   constexpr int hv_count = kFixedValueHeads;
@@ -376,8 +380,10 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       __nv_bfloat16 k_shift1 = __float2bfloat16(0.0f);
 #pragma unroll
       for (int w = 0; w < kConvStateWidth; ++w) {
-        const __nv_bfloat16 q_state = cs_q_for_slot[hk + w * kPackedDim];
-        const __nv_bfloat16 k_state = cs_k_for_slot[hk + w * kPackedDim];
+        const int cs_idx =
+            hk * kConvStateChannelStride + w * kConvStateTapStride;
+        const __nv_bfloat16 q_state = cs_q_for_slot[cs_idx];
+        const __nv_bfloat16 k_state = cs_k_for_slot[cs_idx];
         q_acc += __bfloat162float(q_state) *
                  conv_weight_load<kLocalDim>(w_q_t, hk, w);
         k_acc += __bfloat162float(k_state) *
@@ -397,12 +403,16 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       k_acc += __bfloat162float(k_new) *
                conv_weight_load<kLocalDim>(w_k_t, hk, kKernelWidth - 1);
 
-      cs_q_for_slot[hk] = q_shift0;
-      cs_q_for_slot[hk + kPackedDim] = q_shift1;
-      cs_q_for_slot[hk + 2 * kPackedDim] = q_new;
-      cs_k_for_slot[hk] = k_shift0;
-      cs_k_for_slot[hk + kPackedDim] = k_shift1;
-      cs_k_for_slot[hk + 2 * kPackedDim] = k_new;
+      cs_q_for_slot[hk * kConvStateChannelStride] = q_shift0;
+      cs_q_for_slot[hk * kConvStateChannelStride + kConvStateTapStride] =
+          q_shift1;
+      cs_q_for_slot[hk * kConvStateChannelStride + 2 * kConvStateTapStride] =
+          q_new;
+      cs_k_for_slot[hk * kConvStateChannelStride] = k_shift0;
+      cs_k_for_slot[hk * kConvStateChannelStride + kConvStateTapStride] =
+          k_shift1;
+      cs_k_for_slot[hk * kConvStateChannelStride + 2 * kConvStateTapStride] =
+          k_new;
 
       s_q[k] = silu_fast(q_acc);
       s_k[k] = silu_fast(k_acc);
@@ -426,7 +436,8 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       float k_acc = bias_k == nullptr ? 0.0f : bf16_load(bias_k, hk);
 #pragma unroll
       for (int w = 0; w < kConvStateWidth; ++w) {
-        const int cs_idx = hk + w * kPackedDim;
+        const int cs_idx =
+            hk * kConvStateChannelStride + w * kConvStateTapStride;
         q_acc += bf16_load(cs_q_for_slot, cs_idx) *
                  conv_weight_load<kLocalDim>(w_q_t, hk, w);
         k_acc += bf16_load(cs_k_for_slot, cs_idx) *
@@ -461,7 +472,9 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       __nv_bfloat16 v_shift1 = __float2bfloat16(0.0f);
 #pragma unroll
       for (int w = 0; w < kConvStateWidth; ++w) {
-        const __nv_bfloat16 v_state = cs_v_for_slot[hvv + w * kPackedDim];
+        const int cs_idx =
+            hvv * kConvStateChannelStride + w * kConvStateTapStride;
+        const __nv_bfloat16 v_state = cs_v_for_slot[cs_idx];
         v_acc += __bfloat162float(v_state) *
                  conv_weight_load<kLocalDim>(w_v_t, hvv, w);
         if (w == 1) {
@@ -473,9 +486,11 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       const __nv_bfloat16 v_new = x_v[xv_idx];
       v_acc += __bfloat162float(v_new) *
                conv_weight_load<kLocalDim>(w_v_t, hvv, kKernelWidth - 1);
-      cs_v_for_slot[hvv] = v_shift0;
-      cs_v_for_slot[hvv + kPackedDim] = v_shift1;
-      cs_v_for_slot[hvv + 2 * kPackedDim] = v_new;
+      cs_v_for_slot[hvv * kConvStateChannelStride] = v_shift0;
+      cs_v_for_slot[hvv * kConvStateChannelStride + kConvStateTapStride] =
+          v_shift1;
+      cs_v_for_slot[hvv * kConvStateChannelStride + 2 * kConvStateTapStride] =
+          v_new;
       s_v[v] = silu_fast(v_acc);
 
       if constexpr (kApplyOnorm && kPreloadOnormParams) {
@@ -492,7 +507,8 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
       float v_acc = bias_v == nullptr ? 0.0f : bf16_load(bias_v, hvv);
 #pragma unroll
       for (int w = 0; w < kConvStateWidth; ++w) {
-        const int cs_idx = hvv + w * kPackedDim;
+        const int cs_idx =
+            hvv * kConvStateChannelStride + w * kConvStateTapStride;
         v_acc += bf16_load(cs_v_for_slot, cs_idx) *
                  conv_weight_load<kLocalDim>(w_v_t, hvv, w);
       }
@@ -731,7 +747,8 @@ __launch_bounds__(kThreads, 2) void kda_decode_fusion_many_heads_kernel(
 }
 
 template <int kHeads, bool kApplyOnorm, bool kUpdateConvState,
-          bool kUseLowerBound, bool kApplyBetaSigmoid>
+          bool kUseLowerBound, bool kApplyBetaSigmoid,
+          int kConvStateChannelStride, int kConvStateTapStride>
 void launch_kda_decode_many_heads_raw(
     const void* x_q, const void* x_k, const void* x_v, const void* w_q_t,
     const void* w_k_t, const void* w_v_t, const void* bias_q,
@@ -744,7 +761,7 @@ void launch_kda_decode_many_heads_raw(
   auto kernel = &kda_decode_fusion_many_heads_kernel<
       kApplyOnorm, true, kHeads, kHeads, true, false, false, false, false,
       false, true, true, true, kUpdateConvState, kUseLowerBound,
-      kApplyBetaSigmoid>;
+      kApplyBetaSigmoid, kConvStateChannelStride, kConvStateTapStride>;
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(B, kHeads);
   config.blockDim = dim3(kThreads);
@@ -782,26 +799,39 @@ void launch_kda_decode_many_heads_selected(
     const float* a_log, const void* g, const float* dt_bias, const void* beta,
     const void* onorm_g, const float* onorm_weight,
     const int* ssm_state_indices, const int* cu_seqlens, float* state,
-    void* out, int B, int H, int HV, bool update_conv_cache, float lower_bound,
-    float scale, float onorm_eps, KdaDecodeStrides strides,
-    cudaStream_t stream) {
-#define LAUNCH_KDA_DECODE(NUM_HEADS)                                        \
-  do {                                                                      \
-    if (update_conv_cache) {                                                \
-      launch_kda_decode_many_heads_raw<NUM_HEADS, kApplyOnorm, true,        \
-                                       kUseLowerBound, kApplyBetaSigmoid>(  \
-          x_q, x_k, x_v, w_q_t, w_k_t, w_v_t, bias_q, bias_k, bias_v, cs_q, \
-          cs_k, cs_v, a_log, g, dt_bias, beta, onorm_g, onorm_weight,       \
-          ssm_state_indices, cu_seqlens, state, out, B, H, HV, lower_bound, \
-          scale, onorm_eps, strides, stream);                               \
-    } else {                                                                \
-      launch_kda_decode_many_heads_raw<NUM_HEADS, kApplyOnorm, false,       \
-                                       kUseLowerBound, kApplyBetaSigmoid>(  \
-          x_q, x_k, x_v, w_q_t, w_k_t, w_v_t, bias_q, bias_k, bias_v, cs_q, \
-          cs_k, cs_v, a_log, g, dt_bias, beta, onorm_g, onorm_weight,       \
-          ssm_state_indices, cu_seqlens, state, out, B, H, HV, lower_bound, \
-          scale, onorm_eps, strides, stream);                               \
-    }                                                                       \
+    void* out, int B, int H, int HV, bool update_conv_cache,
+    bool conv_state_is_ds, float lower_bound, float scale, float onorm_eps,
+    KdaDecodeStrides strides, cudaStream_t stream) {
+#define LAUNCH_KDA_DECODE_LAYOUT(NUM_HEADS, CS_CHANNEL_STRIDE, CS_TAP_STRIDE) \
+  do {                                                                        \
+    if (update_conv_cache) {                                                  \
+      launch_kda_decode_many_heads_raw<NUM_HEADS, kApplyOnorm, true,          \
+                                       kUseLowerBound, kApplyBetaSigmoid,     \
+                                       CS_CHANNEL_STRIDE, CS_TAP_STRIDE>(     \
+          x_q, x_k, x_v, w_q_t, w_k_t, w_v_t, bias_q, bias_k, bias_v, cs_q,   \
+          cs_k, cs_v, a_log, g, dt_bias, beta, onorm_g, onorm_weight,         \
+          ssm_state_indices, cu_seqlens, state, out, B, H, HV, lower_bound,   \
+          scale, onorm_eps, strides, stream);                                 \
+    } else {                                                                  \
+      launch_kda_decode_many_heads_raw<NUM_HEADS, kApplyOnorm, false,         \
+                                       kUseLowerBound, kApplyBetaSigmoid,     \
+                                       CS_CHANNEL_STRIDE, CS_TAP_STRIDE>(     \
+          x_q, x_k, x_v, w_q_t, w_k_t, w_v_t, bias_q, bias_k, bias_v, cs_q,   \
+          cs_k, cs_v, a_log, g, dt_bias, beta, onorm_g, onorm_weight,         \
+          ssm_state_indices, cu_seqlens, state, out, B, H, HV, lower_bound,   \
+          scale, onorm_eps, strides, stream);                                 \
+    }                                                                         \
+  } while (false)
+
+  // SD packs (tap, channel) per slot while DS packs (channel, tap); both are
+  // baked into the kernel as compile-time strides.
+#define LAUNCH_KDA_DECODE(NUM_HEADS)                                   \
+  do {                                                                 \
+    if (conv_state_is_ds) {                                            \
+      LAUNCH_KDA_DECODE_LAYOUT(NUM_HEADS, kConvStateWidth, 1);         \
+    } else {                                                           \
+      LAUNCH_KDA_DECODE_LAYOUT(NUM_HEADS, 1, 3 * (NUM_HEADS) * kDimK); \
+    }                                                                  \
   } while (false)
 
   switch (H) {
@@ -818,10 +848,11 @@ void launch_kda_decode_many_heads_selected(
       LAUNCH_KDA_DECODE(96);
       break;
     default:
-      TORCH_CHECK(false, "Unsupported number of heads: ", H);
+      STD_TORCH_CHECK(false, "Unsupported number of heads: ", H);
   }
 
 #undef LAUNCH_KDA_DECODE
+#undef LAUNCH_KDA_DECODE_LAYOUT
 }
 
 struct KdaDecodeLaunchParams {
@@ -851,6 +882,7 @@ struct KdaDecodeLaunchParams {
   int H;
   int HV;
   bool update_conv_cache;
+  bool conv_state_is_ds;
   float lower_bound;
   float scale;
   float onorm_eps;
@@ -865,8 +897,8 @@ void launch_kda_decode_selected_backend(const KdaDecodeLaunchParams& p) {
       p.x_q, p.x_k, p.x_v, p.w_q_t, p.w_k_t, p.w_v_t, p.bias_q, p.bias_k,
       p.bias_v, p.cs_q, p.cs_k, p.cs_v, p.a_log, p.g, p.dt_bias, p.beta,
       p.onorm_g, p.onorm_weight, p.ssm_state_indices, p.cu_seqlens, p.state,
-      p.out, p.B, p.H, p.HV, p.update_conv_cache, p.lower_bound, p.scale,
-      p.onorm_eps, p.strides, p.stream);
+      p.out, p.B, p.H, p.HV, p.update_conv_cache, p.conv_state_is_ds,
+      p.lower_bound, p.scale, p.onorm_eps, p.strides, p.stream);
 }
 
 template <bool kApplyOnorm, bool kUseLowerBound>
@@ -914,6 +946,8 @@ extern "C" void launch_kda_decode_many_heads_cuda(
     cudaStream_t stream) {
   const KdaDecodeStrides strides{raw_strides[0], raw_strides[1], raw_strides[2],
                                  raw_strides[3], raw_strides[4]};
+  const bool conv_state_is_ds =
+      raw_strides[5] == kConvStateWidth && raw_strides[6] == 1;
   const KdaDecodeLaunchParams params{x_q,
                                      x_k,
                                      x_v,
@@ -940,6 +974,7 @@ extern "C" void launch_kda_decode_many_heads_cuda(
                                      H,
                                      HV,
                                      update_conv_cache,
+                                     conv_state_is_ds,
                                      lower_bound,
                                      scale,
                                      onorm_eps,
@@ -950,110 +985,117 @@ extern "C" void launch_kda_decode_many_heads_cuda(
 }
 
 void fused_kda_decode(
-    torch::Tensor const& x, torch::Tensor const& weight,
-    std::optional<torch::Tensor> bias,
-    torch::Tensor& conv_state, torch::Tensor const& raw_g,
-    torch::Tensor const& raw_beta, torch::Tensor const& a_log,
-    torch::Tensor const& dt_bias,
-    torch::Tensor const& state_indices, torch::Tensor& state,
-    torch::Tensor& out, std::optional<double> lower_bound,
-    std::optional<torch::Tensor> output_gate,
-    std::optional<torch::Tensor> norm_weight, double norm_eps) {
+    torch::stable::Tensor const& x, torch::stable::Tensor const& weight,
+    std::optional<torch::stable::Tensor> bias,
+    torch::stable::Tensor& conv_state, torch::stable::Tensor const& raw_g,
+    torch::stable::Tensor const& raw_beta, torch::stable::Tensor const& a_log,
+    torch::stable::Tensor const& dt_bias,
+    torch::stable::Tensor const& state_indices, torch::stable::Tensor& state,
+    torch::stable::Tensor& out, std::optional<double> lower_bound,
+    std::optional<torch::stable::Tensor> output_gate,
+    std::optional<torch::stable::Tensor> norm_weight, double norm_eps) {
+  DEBUG_TRACE_PARAMS(x, weight, bias, conv_state, raw_g, raw_beta, a_log, dt_bias, state_indices, state, out, lower_bound, output_gate, norm_weight, norm_eps);
+  DEBUG_DUMP_PARAMS(x, weight, bias, conv_state, raw_g, raw_beta, a_log, dt_bias, state_indices, state, out, lower_bound, output_gate, norm_weight, norm_eps);
   using torch::headeronly::ScalarType;
   constexpr int kHeadDim = 128;
   constexpr int kConvWidth = 4;
 
-  TORCH_CHECK(x.is_cuda() && x.scalar_type() == ScalarType::BFloat16,
+  STD_TORCH_CHECK(x.is_cuda() && x.scalar_type() == ScalarType::BFloat16,
                   "x must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == ScalarType::Float,
+  STD_TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == ScalarType::Float,
                   "weight must be a CUDA float32 tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       conv_state.is_cuda() && conv_state.scalar_type() == ScalarType::BFloat16,
       "conv_state must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       raw_g.is_cuda() && raw_g.scalar_type() == ScalarType::BFloat16,
       "raw_g must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       raw_beta.is_cuda() && raw_beta.scalar_type() == ScalarType::BFloat16,
       "raw_beta must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(a_log.is_cuda() && a_log.scalar_type() == ScalarType::Float,
+  STD_TORCH_CHECK(a_log.is_cuda() && a_log.scalar_type() == ScalarType::Float,
                   "A_log must be a CUDA float32 tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       dt_bias.is_cuda() && dt_bias.scalar_type() == ScalarType::Float,
       "dt_bias must be a CUDA float32 tensor");
-  TORCH_CHECK(state.is_cuda() && state.scalar_type() == ScalarType::Float,
+  STD_TORCH_CHECK(state.is_cuda() && state.scalar_type() == ScalarType::Float,
                   "state must be a CUDA float32 tensor");
-  TORCH_CHECK(out.is_cuda() && out.scalar_type() == ScalarType::BFloat16,
+  STD_TORCH_CHECK(out.is_cuda() && out.scalar_type() == ScalarType::BFloat16,
                   "out must be a CUDA bfloat16 tensor");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       state_indices.is_cuda() && state_indices.scalar_type() == ScalarType::Int,
       "state_indices must be a CUDA int32 tensor");
 
-  TORCH_CHECK(x.dim() == 2, "x must have shape [B, 3 * H * 128]");
+  STD_TORCH_CHECK(x.dim() == 2, "x must have shape [B, 3 * H * 128]");
   int const batch_size = static_cast<int>(x.size(0));
   int64_t const qkv_width = x.size(1);
-  TORCH_CHECK(qkv_width % (3 * kHeadDim) == 0,
+  STD_TORCH_CHECK(qkv_width % (3 * kHeadDim) == 0,
                   "x must have shape [B, 3 * H * 128]");
   int64_t const num_heads = qkv_width / (3 * kHeadDim);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       num_heads == 12 || num_heads == 24 || num_heads == 48 || num_heads == 96,
       "H must be 12, 24, 48, or 96, got ", num_heads);
-  TORCH_CHECK(batch_size > 0,
+  STD_TORCH_CHECK(batch_size > 0,
                   "KDA decode fusion requires at least one row");
   int const dim = num_heads * kHeadDim;
 
-  TORCH_CHECK(weight.dim() == 3 && weight.is_contiguous() &&
+  STD_TORCH_CHECK(weight.dim() == 3 && weight.is_contiguous() &&
                       weight.size(0) == 3 && weight.size(1) == kConvWidth &&
                       weight.size(2) == dim,
                   "weight must have shape [3, 4, H * 128]");
-  TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(1) == 3 * dim &&
+  STD_TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(1) == 3 * dim &&
                       conv_state.size(2) == kConvWidth - 1,
                   "conv_state must have shape [slots, 3 * H * 128, 3]");
-  TORCH_CHECK(raw_g.dim() == 4 && raw_g.size(0) == 1 &&
+  STD_TORCH_CHECK(raw_g.dim() == 4 && raw_g.size(0) == 1 &&
                       raw_g.size(1) == batch_size &&
                       raw_g.size(2) == num_heads && raw_g.size(3) == kHeadDim,
                   "raw_g must have shape [1, B, H, 128]");
-  TORCH_CHECK(raw_beta.dim() == 3 && raw_beta.size(0) == 1 &&
+  STD_TORCH_CHECK(raw_beta.dim() == 3 && raw_beta.size(0) == 1 &&
                       raw_beta.size(1) == batch_size &&
                       raw_beta.size(2) == num_heads,
                   "raw_beta must have shape [1, B, H]");
-  TORCH_CHECK(a_log.is_contiguous() && a_log.numel() == num_heads,
+  STD_TORCH_CHECK(a_log.is_contiguous() && a_log.numel() == num_heads,
                   "A_log must be contiguous with H elements");
-  TORCH_CHECK(dt_bias.is_contiguous() && dt_bias.numel() == dim,
+  STD_TORCH_CHECK(dt_bias.is_contiguous() && dt_bias.numel() == dim,
                   "dt_bias must be contiguous with H * 128 elements");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       state_indices.is_contiguous() && state_indices.numel() == batch_size,
       "state_indices must be contiguous with B elements");
-  TORCH_CHECK(state.dim() == 4 && state.size(1) == num_heads &&
+  STD_TORCH_CHECK(state.dim() == 4 && state.size(1) == num_heads &&
                       state.size(2) == kHeadDim && state.size(3) == kHeadDim,
                   "state must have shape [slots, H, 128, 128]");
-  TORCH_CHECK(out.dim() == 4 && out.size(0) == 1 &&
+  STD_TORCH_CHECK(out.dim() == 4 && out.size(0) == 1 &&
                       out.size(1) == batch_size && out.size(2) == num_heads &&
                       out.size(3) == kHeadDim,
                   "out must have shape [1, B, H, 128]");
-  TORCH_CHECK(x.stride(1) == 1,
+  STD_TORCH_CHECK(x.stride(1) == 1,
                   "x must be contiguous in its channel dimension");
-  TORCH_CHECK(conv_state.stride(0) >= 3 * dim * (kConvWidth - 1) &&
-                      conv_state.stride(1) == 1 &&
-                      conv_state.stride(2) == 3 * dim,
-                  "conv_state must use the SD cache layout");
-  TORCH_CHECK(state.stride(0) >= num_heads * kHeadDim * kHeadDim &&
+  // Both conv-state cache layouts are supported: SD stores (state_len, dim)
+  // per block while DS stores (dim, state_len). The kernel only needs the
+  // per-plane strides.
+  STD_TORCH_CHECK(
+      conv_state.stride(0) >= 3 * dim * (kConvWidth - 1) &&
+          ((conv_state.stride(1) == 1 && conv_state.stride(2) == 3 * dim) ||
+           (conv_state.stride(1) == kConvWidth - 1 &&
+            conv_state.stride(2) == 1)),
+      "conv_state must use the SD or DS cache layout");
+  STD_TORCH_CHECK(state.stride(0) >= num_heads * kHeadDim * kHeadDim &&
                       state.stride(1) == kHeadDim * kHeadDim &&
                       state.stride(2) == kHeadDim && state.stride(3) == 1,
                   "state must have contiguous [H, 128, 128] slot contents");
-  TORCH_CHECK(raw_g.is_contiguous(), "raw_g must be contiguous");
-  TORCH_CHECK(raw_beta.stride(2) == 1,
+  STD_TORCH_CHECK(raw_g.is_contiguous(), "raw_g must be contiguous");
+  STD_TORCH_CHECK(raw_beta.stride(2) == 1,
                   "raw_beta must be contiguous in its head dimension");
-  TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
+  STD_TORCH_CHECK(out.is_contiguous(), "out must be contiguous");
 
   bool const apply_onorm = output_gate.has_value();
-  TORCH_CHECK(apply_onorm == norm_weight.has_value(),
+  STD_TORCH_CHECK(apply_onorm == norm_weight.has_value(),
                   "output_gate and norm_weight must be provided together");
   void const* output_gate_ptr = nullptr;
   float const* norm_weight_ptr = nullptr;
   int64_t output_gate_row_stride = 0;
   if (apply_onorm) {
-    TORCH_CHECK(output_gate->is_cuda() &&
+    STD_TORCH_CHECK(output_gate->is_cuda() &&
                         output_gate->scalar_type() == ScalarType::BFloat16,
                     "output_gate must be a CUDA bfloat16 tensor");
     bool const gate_is_3d =
@@ -1063,21 +1105,21 @@ void fused_kda_decode(
         output_gate->dim() == 4 && output_gate->size(0) == 1 &&
         output_gate->size(1) == batch_size &&
         output_gate->size(2) == num_heads && output_gate->size(3) == kHeadDim;
-    TORCH_CHECK(gate_is_3d || gate_is_4d,
+    STD_TORCH_CHECK(gate_is_3d || gate_is_4d,
                     "output_gate must have shape [B, H, 128] or "
                     "[1, B, H, 128]");
     int const row_dim = gate_is_3d ? 0 : 1;
-    TORCH_CHECK(output_gate->stride(output_gate->dim() - 1) == 1,
+    STD_TORCH_CHECK(output_gate->stride(output_gate->dim() - 1) == 1,
                     "output_gate must be contiguous in its last dimension");
-    TORCH_CHECK(output_gate->stride(row_dim + 1) == kHeadDim,
+    STD_TORCH_CHECK(output_gate->stride(row_dim + 1) == kHeadDim,
                     "output_gate must have contiguous head rows");
-    TORCH_CHECK(norm_weight->is_cuda() &&
+    STD_TORCH_CHECK(norm_weight->is_cuda() &&
                         norm_weight->scalar_type() == ScalarType::Float,
                     "norm_weight must be a CUDA float32 tensor");
-    TORCH_CHECK(
+    STD_TORCH_CHECK(
         norm_weight->is_contiguous() && norm_weight->numel() == kHeadDim,
         "norm_weight must be contiguous with 128 elements");
-    TORCH_CHECK(norm_eps >= 0.0, "norm_eps must be non-negative");
+    STD_TORCH_CHECK(norm_eps >= 0.0, "norm_eps must be non-negative");
     output_gate_ptr = output_gate->data_ptr();
     norm_weight_ptr = static_cast<float const*>(norm_weight->data_ptr());
     output_gate_row_stride = output_gate->stride(row_dim);
@@ -1085,9 +1127,9 @@ void fused_kda_decode(
 
   void const* bias_ptr = nullptr;
   if (bias.has_value()) {
-    TORCH_CHECK(bias->is_cuda() && bias->scalar_type() == ScalarType::Float,
+    STD_TORCH_CHECK(bias->is_cuda() && bias->scalar_type() == ScalarType::Float,
                     "bias must be a CUDA float32 tensor");
-    TORCH_CHECK(bias->is_contiguous() && bias->numel() == 3 * dim,
+    STD_TORCH_CHECK(bias->is_contiguous() && bias->numel() == 3 * dim,
                     "bias must be contiguous with 3 * H * 128 elements");
     bias_ptr = bias->data_ptr();
   }
@@ -1102,16 +1144,17 @@ void fused_kda_decode(
   int64_t const conv_segment_bytes =
       dim * conv_state.stride(1) * sizeof(__nv_bfloat16);
   int64_t const bias_segment_bytes = dim * sizeof(float);
-  std::array<int64_t, 5> const strides{
+  std::array<int64_t, 7> const strides{
       x.stride(0),          raw_beta.stride(1), output_gate_row_stride,
-      conv_state.stride(0), state.stride(0),
+      conv_state.stride(0), state.stride(0),    conv_state.stride(1),
+      conv_state.stride(2),
   };
   bool const use_lower_bound = lower_bound.has_value();
   float const lower_bound_value =
       use_lower_bound ? static_cast<float>(*lower_bound) : 0.0f;
 
-  const at::cuda::CUDAGuard device_guard(x.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(x.get_device_index());
+  cudaStream_t stream = ::get_current_cuda_stream(x.get_device_index());
   launch_kda_decode_many_heads_cuda(
       x_ptr, x_ptr + segment_bytes, x_ptr + 2 * segment_bytes, weight_ptr,
       weight_ptr + weight_segment_bytes, weight_ptr + 2 * weight_segment_bytes,
@@ -1129,7 +1172,7 @@ void fused_kda_decode(
       lower_bound_value, 0.08838834764831845f, static_cast<float>(norm_eps),
       strides.data(), stream);
   cudaError_t const error = cudaGetLastError();
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       error == cudaSuccess,
       "Kimi K3 KDA decode kernel launch failed: ", cudaGetErrorString(error));
 }

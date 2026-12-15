@@ -33,7 +33,7 @@ inline Fp8KVCacheDataType get_fp8_kv_cache_data_type(
   } else if (dtype_str == "int8") {
     return Fp8KVCacheDataType::kInt8;
   }
-  TORCH_CHECK(false, "Unsupported fp8 kv cache data type: ", dtype_str);
+  STD_TORCH_CHECK(false, "Unsupported fp8 kv cache data type: ", dtype_str);
 }
 
 

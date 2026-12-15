@@ -1,4 +1,6 @@
 import functools
+import math
+import re
 from functools import lru_cache
 from typing import Any, Optional, Tuple
 
@@ -366,9 +368,20 @@ def sparse_attention_fwd_kernel_v1(
             H0 = g_i * padded_H + (0 if REPLICATE_H == 1 else (bx % REPLICATE_H) * 32)
             H1 = H0 + H_per_block
 
-            T.copy(Q[b_i, s_i, H0:H1, :D], Q_shared)
-            if has_tail:
-                T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_shared)
+            if H < H_per_block:
+                for h_i, d_i in T.Parallel(H_per_block, D):
+                    Q_shared[h_i, d_i] = T.if_then_else(
+                        h_i < H, Q[b_i, s_i, h_i, d_i], 0
+                    )
+                if has_tail:
+                    for h_i, d_i in T.Parallel(H_per_block, D_tail):
+                        Q_tail_shared[h_i, d_i] = T.if_then_else(
+                            h_i < H, Q[b_i, s_i, h_i, D + d_i], 0
+                        )
+            else:
+                T.copy(Q[b_i, s_i, H0:H1, :D], Q_shared)
+                if has_tail:
+                    T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_shared)
 
             for i_i in T.Pipelined(NI, num_stages=num_stages):
 
@@ -376,16 +389,15 @@ def sparse_attention_fwd_kernel_v1(
                     mask[bi_i] = Indices[b_i, s_i, g_i, i_i * BI + bi_i] >= 0
 
                 for bi_i, d_i in T.Parallel(BI, D):
+                    idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
                     KV_shared[bi_i, d_i] = KV[
-                        b_i, Indices[b_i, s_i, g_i, i_i * BI + bi_i], g_i, d_i
+                        b_i, T.if_then_else(idx >= 0, idx, 0), g_i, d_i
                     ]
                 if has_tail:
                     for bi_i, d_i in T.Parallel(BI, D_tail):
+                        idx = Indices[b_i, s_i, g_i, i_i * BI + bi_i]
                         K_tail_shared[bi_i, d_i] = KV[
-                            b_i,
-                            Indices[b_i, s_i, g_i, i_i * BI + bi_i],
-                            g_i,
-                            D + d_i,
+                            b_i, T.if_then_else(idx >= 0, idx, 0), g_i, D + d_i
                         ]
 
                 for h_i, bi_i in T.Parallel(H_per_block, BI):
@@ -426,14 +438,24 @@ def sparse_attention_fwd_kernel_v1(
 
             # Rescale
             for h_i, d_i in T.Parallel(H_per_block, D):
-                acc_o[h_i, d_i] /= sumexp[h_i]
+                acc_o[h_i, d_i] /= T.if_then_else(
+                    sumexp[h_i] == 0.0, 1.0, sumexp[h_i]
+                )
             for h_i in T.Parallel(H_per_block):
                 sumexp[h_i] = T.log2(sumexp[h_i]) + m_i[h_i] * sm_scale
-            if return_lse:
-                T.copy(sumexp, LSE[b_i, s_i, H0:H1])
-
-            T.copy(acc_o, O_shared)
-            T.copy(acc_o, Output[b_i, s_i, H0:H1, :])
+            if H < H_per_block:
+                if return_lse:
+                    for h_i in T.Parallel(H_per_block):
+                        if h_i < H:
+                            LSE[b_i, s_i, h_i] = sumexp[h_i]
+                for h_i, d_i in T.Parallel(H_per_block, D):
+                    if h_i < H:
+                        Output[b_i, s_i, h_i, d_i] = acc_o[h_i, d_i]
+            else:
+                if return_lse:
+                    T.copy(sumexp, LSE[b_i, s_i, H0:H1])
+                T.copy(acc_o, O_shared)
+                T.copy(acc_o, Output[b_i, s_i, H0:H1, :])
 
     return main
 
@@ -942,9 +964,20 @@ def sparse_mla_fwd_decode_partial(
             H0 = (bx % REPLICATE_H) * H_per_block
             H1 = H0 + H_per_block
 
-            T.copy(Q[b_i, s_i, H0:H1, :D], Q_buf)
-            if D_tail > 0:
-                T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_buf)
+            if heads < H_per_block:
+                for h_i, d_i in T.Parallel(H_per_block, D):
+                    Q_buf[h_i, d_i] = T.if_then_else(
+                        h_i < heads, Q[b_i, s_i, h_i, d_i], 0
+                    )
+                if D_tail > 0:
+                    for h_i, d_i in T.Parallel(H_per_block, D_tail):
+                        Q_tail_buf[h_i, d_i] = T.if_then_else(
+                            h_i < heads, Q[b_i, s_i, h_i, D + d_i], 0
+                        )
+            else:
+                T.copy(Q[b_i, s_i, H0:H1, :D], Q_buf)
+                if D_tail > 0:
+                    T.copy(Q[b_i, s_i, H0:H1, D:], Q_tail_buf)
 
             for k_i in T.Pipelined(inner_iter, num_stages=num_stages):
                 topk_block_i = group_i * inner_iter + k_i
@@ -1031,8 +1064,16 @@ def sparse_mla_fwd_decode_partial(
                     T.log2(sumexp[h_i]) + m_i[h_i] * sm_scale,
                 )
 
-            T.copy(acc_o, Partial_O[b_i, s_i, group_i, H0:H1, :])
-            T.copy(sumexp, Partial_Lse[b_i, s_i, group_i, H0:H1])
+            if heads < H_per_block:
+                for h_i, d_i in T.Parallel(H_per_block, D):
+                    if h_i < heads:
+                        Partial_O[b_i, s_i, group_i, h_i, d_i] = acc_o[h_i, d_i]
+                for h_i in T.Parallel(H_per_block):
+                    if h_i < heads:
+                        Partial_Lse[b_i, s_i, group_i, h_i] = sumexp[h_i]
+            else:
+                T.copy(acc_o, Partial_O[b_i, s_i, group_i, H0:H1, :])
+                T.copy(sumexp, Partial_Lse[b_i, s_i, group_i, H0:H1])
 
     return main
 
@@ -1123,22 +1164,242 @@ def sparse_mla_fwd_decode_combine(
     return main
 
 
-class _SparseAttentionV1SplitKV:
-    """Callable wrapper for the partial and merge kernels.
+def _validate_sparse_inputs(q, kv, indices, d_v, *, batched=False):
+    rank = 4 if batched else 3
+    if q.ndim != rank or kv.ndim != rank or indices.ndim != rank:
+        raise ValueError(f"q, kv and indices must all have rank {rank}")
+    if q.device != kv.device or q.device != indices.device:
+        raise ValueError("q, kv and indices must be on the same device")
+    if indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("indices must be int32 or int64")
+    if batched and not (q.shape[0] == kv.shape[0] == indices.shape[0]):
+        raise ValueError("q, kv and indices must have the same batch size")
+    if q.shape[-3] != indices.shape[-3] or kv.shape[-2] != indices.shape[-2]:
+        raise ValueError("query length and KV groups must match indices")
+    if kv.shape[-3] < 1 or q.shape[-1] != kv.shape[-1]:
+        raise ValueError("KV must be nonempty and have the same key dimension as q")
+    if kv.shape[-2] < 1 or q.shape[-2] < 1 or q.shape[-2] % kv.shape[-2]:
+        raise ValueError("positive query heads must be divisible by KV groups")
+    if not 0 < d_v <= q.shape[-1]:
+        raise ValueError("d_v must be positive and no greater than the key dimension")
 
-    Its call signature is deliberately identical to the v1 TileLang adapter:
-    ``kernel(q, kv, indices, lse) -> output``.  The fourth argument is kept
-    for source compatibility; MTP6 currently does not consume an LSE output.
+
+def _can_use_sparse_kernels(q, kv, indices):
+    return (q.is_cuda and q.dtype == kv.dtype == torch.bfloat16
+            and indices.dtype == torch.int32
+            and q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous())
+
+
+class _SparseAttentionGeneric:
+    """Bounded-workspace PyTorch forward; no head, tile or TopK alignment rules.
+
+    Indices define the attention pattern, including any causal restriction.
+    Negative indices are padding; nonnegative indices must be in the KV pool.
+    LSE uses log2, matching the TileLang kernels. Empty rows return zero/-inf.
     """
 
-    def __init__(self, partial_kernel, combine_kernel):
-        self.partial_kernel = partial_kernel
-        self.combine_kernel = combine_kernel
+    def __init__(self, config):
+        (self.heads, self.dim, self.tail_dim, self.topk, self.kv_group,
+         scale, self.return_lse) = config
+        self.scale = (self.dim + self.tail_dim) ** -0.5 if scale is None else scale
+
+    @torch.no_grad()
+    def __call__(self, q, kv, indices, lse):
+        _validate_sparse_inputs(q, kv, indices, self.dim, batched=True)
+        if (q.shape[-2:] != (self.heads, self.dim + self.tail_dim)
+                or indices.shape[-2:] != (self.kv_group, self.topk)):
+            raise ValueError("input shapes do not match the sparse-attention factory")
+        if q.dtype not in (torch.bfloat16, torch.float16, torch.float32) or kv.dtype != q.dtype:
+            raise ValueError("generic sparse attention requires matching BF16, FP16 or FP32 q/kv")
+        if self.return_lse and (lse.shape != q.shape[:-1] or lse.dtype != torch.float32
+                                or lse.device != q.device):
+            raise ValueError("LSE buffer must be FP32 with shape [batch, queries, heads]")
+        output = torch.empty((*q.shape[:-1], self.dim), device=q.device, dtype=q.dtype)
+        heads_per_group = self.heads // self.kv_group
+        # Stream over sparse entries; never materialize [S, H, N] dense scores
+        # or gather the complete [S, TopK, D] KV tensor.
+        for batch in range(q.shape[0]):
+            for query0 in range(0, q.shape[1], 16):
+                query1 = min(query0 + 16, q.shape[1])
+                for group in range(self.kv_group):
+                    for local_head0 in range(0, heads_per_group, 64):
+                        head0 = group * heads_per_group + local_head0
+                        head1 = min(head0 + 64, (group + 1) * heads_per_group)
+                        queries = q[batch, query0:query1, head0:head1].float()
+                        row_shape = queries.shape[:-1]
+                        maximum = torch.full(row_shape, -torch.inf, device=q.device, dtype=torch.float32)
+                        denominator = torch.zeros(row_shape, device=q.device, dtype=torch.float32)
+                        numerator = torch.zeros((*row_shape, self.dim), device=q.device, dtype=torch.float32)
+                        for index0 in range(0, self.topk, 256):
+                            selected = indices[batch, query0:query1, group, index0:index0 + 256]
+                            valid = selected >= 0
+                            values = kv[batch, selected.clamp_min(0).long(), group].float()
+                            values = torch.where(valid.unsqueeze(-1), values, 0.0)
+                            scores = torch.matmul(queries, values.transpose(-1, -2)) * self.scale
+                            scores.masked_fill_(~valid.unsqueeze(1), -torch.inf)
+                            new_maximum = torch.maximum(maximum, scores.amax(dim=-1))
+                            # All-masked tiles must not evaluate -inf - -inf.
+                            shift = torch.where(new_maximum == -torch.inf, 0.0, new_maximum)
+                            correction = torch.exp(maximum - shift)
+                            probabilities = torch.exp(scores - shift.unsqueeze(-1))
+                            denominator = denominator * correction + probabilities.sum(dim=-1)
+                            numerator = (numerator * correction.unsqueeze(-1)
+                                         + torch.matmul(probabilities, values[..., :self.dim]))
+                            maximum = new_maximum
+                        result = numerator / torch.where(denominator == 0, 1.0, denominator).unsqueeze(-1)
+                        output[batch, query0:query1, head0:head1] = result.to(q.dtype)
+                        if self.return_lse:
+                            lse[batch, query0:query1, head0:head1] = (
+                                torch.log2(denominator) + maximum * math.log2(math.e)
+                            )
+        return output
+
+
+def _sparse_compile_device():
+    return torch.cuda.current_device() if torch.cuda.is_available() else None
+
+
+def _is_sparse_launch_resource_error(error):
+    # These launch failures happen before the rejected kernel executes. Do not
+    # swallow OOM, illegal memory accesses, device asserts or arbitrary errors.
+    message = str(error).lower()
+    # MACA reports excess dynamic shared memory as InvalidValue through TVM.
+    # Only classify it as a resource error when the requested bytes exceed the
+    # actual device limit; arbitrary InvalidValue errors must still propagate.
+    if "macalaunch error: mcerrorinvalidvalue" in message:
+        match = re.search(r"dyn_smem_bytes=(\d+)", message)
+        if match:
+            limit = torch.cuda.get_device_properties(torch.cuda.current_device()).shared_memory_per_block
+            if int(match.group(1)) > limit:
+                return True
+    return any(text in message for text in (
+        "too many resources requested for launch", "invalid configuration argument",
+        "no kernel image is available", "invalid device function",
+        "requested dynamic shared memory", "failed to set the allowed dynamic shared memory",
+    ))
+
+
+class _SparseObjectKey:
+    # TileLang JITImpl objects are unhashable. Retain the object in the key so
+    # identity cannot be reused while a cached result is still alive.
+    def __init__(self, value):
+        self.value = value
+
+    def __hash__(self):
+        return id(self.value)
+
+    def __eq__(self, other):
+        return isinstance(other, _SparseObjectKey) and self.value is other.value
+
+
+def _compile_sparse_candidate(factory, device, args, kwargs):
+    return _compile_sparse_candidate_cached(_SparseObjectKey(factory), device, args, kwargs)
+
+
+@lru_cache(maxsize=256)
+def _compile_sparse_candidate_cached(factory_key, device, args, kwargs):
+    factory = factory_key.value
+    if device is None:
+        return None
+    try:
+        return factory(*args, **dict(kwargs))
+    except (tilelang.tvm.error.TVMError, NotImplementedError) as error:
+        logger.warning("Sparse attention compilation unsupported; using fallback: %s", error)
+        return None
+    except RuntimeError as error:
+        # Native compiler failures (MCRTC/NVRTC/NVCC and the host adapter)
+        # are RuntimeError rather than TVMError in some TileLang versions.
+        message = str(error).lower()
+        compile_failure = any(marker in message for marker in (
+            "compilation error:", "compilation failed!", "compile kernel failed because of",
+        ))
+        if not compile_failure and not _is_sparse_launch_resource_error(error):
+            raise
+        logger.warning("Sparse attention compilation/resources unsupported; using fallback: %s", error)
+        return None
+
+
+class _SparseAttentionFallback:
+    def __init__(self, kernel, config):
+        self.kernel = kernel
+        self.generic = _SparseAttentionGeneric(config)
 
     def __call__(self, q, kv, indices, lse):
-        del lse
-        partial_o, partial_lse = self.partial_kernel(q, kv, indices)
-        return self.combine_kernel(partial_o, partial_lse)
+        if self.kernel is None or q.shape[1] == 0 or not _can_use_sparse_kernels(q, kv, indices):
+            return self.generic(q, kv, indices, lse)
+        try:
+            return self.kernel(q, kv, indices, lse)
+        except (RuntimeError, tilelang.tvm.error.TVMError) as error:
+            if not _is_sparse_launch_resource_error(error):
+                raise
+            logger.warning("Sparse attention launch unsupported; using generic fallback: %s", error)
+            self.kernel = None
+            return self.generic(q, kv, indices, lse)
+
+
+def _wrap_sparse_fallback(kernel, config, device):
+    return _cached_sparse_fallback(_SparseObjectKey(kernel), config, device)
+
+
+@lru_cache(maxsize=128)
+def _cached_sparse_fallback(kernel_key, config, device):
+    return _SparseAttentionFallback(kernel_key.value, config)
+
+
+def _make_sparse_fallback(config, is_causal=True):
+    heads, dim, tail, topk, groups, scale, return_lse = config
+    power_of_two = lambda n: n > 0 and n & (n - 1) == 0
+    v1_supported = (
+        groups == 1 and is_causal and topk > 0 and topk % 64 == 0
+        and (heads <= 32 or heads % 32 == 0)
+        and dim >= 16 and (power_of_two(dim) or dim % 64 == 0)
+        and (tail == 0 or (tail >= 16 and power_of_two(tail)))
+        and (scale is None or scale > 0)
+    )
+    device = _sparse_compile_device()
+    kernel = None
+    if v1_supported:
+        kernel = _compile_sparse_candidate(
+            sparse_attention_fwd_kernel_v1, device, (heads, dim, tail, topk),
+            tuple(dict(kv_group=groups, sm_scale=scale, is_causal=is_causal,
+                       return_lse=return_lse).items()),
+        )
+    return _wrap_sparse_fallback(kernel, config, device)
+
+
+class _SparseAttentionV1SplitKV:
+    """Partial + combine with a generic fallback for resource-limited devices."""
+
+    def __init__(self, partial_kernel, combine_kernel, config):
+        self.partial_kernel = partial_kernel
+        self.combine_kernel = combine_kernel
+        self.generic = _SparseAttentionGeneric(config)
+        self.disabled = False
+
+    def __call__(self, q, kv, indices, lse):
+        if (self.disabled or q.shape[0] != 1 or q.shape[1] == 0
+                or not _can_use_sparse_kernels(q, kv, indices)):
+            return self.generic(q, kv, indices, lse)
+        try:
+            partial_o, partial_lse = self.partial_kernel(q, kv, indices)
+            return self.combine_kernel(partial_o, partial_lse)
+        except (RuntimeError, tilelang.tvm.error.TVMError) as error:
+            if not _is_sparse_launch_resource_error(error):
+                raise
+            logger.warning("Split-KV launch unsupported; using generic fallback: %s", error)
+            self.disabled = True
+            return self.generic(q, kv, indices, lse)
+
+
+def _wrap_sparse_splitkv(partial_kernel, combine_kernel, config, device):
+    return _cached_sparse_splitkv(
+        _SparseObjectKey(partial_kernel), _SparseObjectKey(combine_kernel), config, device
+    )
+
+
+@lru_cache(maxsize=128)
+def _cached_sparse_splitkv(partial_key, combine_key, config, device):
+    return _SparseAttentionV1SplitKV(partial_key.value, combine_key.value, config)
 
 
 def sparse_attention_fwd_kernel_v1_splitkv(
@@ -1151,57 +1412,86 @@ def sparse_attention_fwd_kernel_v1_splitkv(
     sm_scale=None,
     is_causal=True,
     block_I=32,
-    num_stages=2,
-    threads=256,
-    heads_per_block=32,
+    num_stages=None,
+    threads=None,
+    heads_per_block=None,
     split_kv=11,
-    combine_heads_per_block=16,
+    combine_heads_per_block=None,
     return_lse=False,
 ):
-    """Split-KV sparse-attention implementation.
+    """Build Split-KV, with v1 and generic PyTorch fallback for other shapes.
 
-    This is an additional factory; ``sparse_attention_fwd_kernel_v1`` above
-    remains untouched as the reference/fallback path.  The tested production
-    configuration is 64 heads, dim=512, tail_dim=0, topk=2112, kv_group=1.
-    Split-KV makes more partial CTAs, then merges them with a global online
-    softmax, preserving the v1 output semantics.
+    The optimized path targets BF16 H4/H8/H16/H32/H64, D512, and one KV
+    group. Small heads use a padded 16-head GEMM tile with guarded I/O.
+    Other v1-compatible shapes and requests for LSE retain v1 semantics.
+    Explicit scheduling options are optimization hints, not input constraints.
     """
+    if (num_heads < 1 or dim < 1 or tail_dim < 0 or topk < 0 or kv_group < 1
+            or num_heads % kv_group):
+        raise ValueError("invalid heads, dimensions, TopK or KV groups")
+    if sm_scale is not None and not math.isfinite(sm_scale):
+        raise ValueError("sm_scale must be finite")
+    config = (num_heads, dim, tail_dim, topk, kv_group, sm_scale, return_lse)
+    if heads_per_block is None:
+        heads_per_block = max(16, min(32, num_heads))
+    if combine_heads_per_block is None:
+        combine_heads_per_block = min(16, num_heads)
+    if threads is None:
+        threads = 128 if num_heads <= 16 else 256
+    if num_stages is None:
+        num_stages, _ = _select_splitkv_num_stages()
 
-    assert tail_dim == 0, "split-KV currently requires tail_dim=0"
-    assert kv_group == 1, "split-KV currently requires kv_group=1"
-    assert is_causal is True, "non-causal attention is unsupported"
-    assert return_lse is False, "split-KV does not return LSE"
-    assert num_heads % heads_per_block == 0
-    assert num_heads % combine_heads_per_block == 0
-    assert topk % block_I == 0
-    tile_count = topk // block_I
-    assert tile_count % split_kv == 0, (
-        f"topk/block_I ({tile_count}) must be divisible by split_kv ({split_kv})"
+    supported = (
+        num_heads in (4, 8, 16, 32, 64)
+        and dim == 512
+        and tail_dim == 0
+        and kv_group == 1
+        and is_causal is True
+        and return_lse is False
+        and (sm_scale is None or sm_scale > 0)
+        and topk > 0
+        and block_I in (32, 64)
+        and num_stages in (1, 2)
+        and threads in (128, 256)
+        and heads_per_block in (16, 32, 64)
+        # A 16x32 score tile cannot cover four MACA warps.
+        and not (
+            min(num_heads, heads_per_block) <= 16 and block_I == 32 and threads == 256
+        )
+        and (num_heads <= heads_per_block or num_heads % heads_per_block == 0)
+        and combine_heads_per_block > 0
+        and num_heads % combine_heads_per_block == 0
+        and split_kv > 0
+        and topk % (block_I * split_kv) == 0
     )
+    if not supported:
+        return _make_sparse_fallback(config, is_causal)
 
-    partial_kernel = sparse_mla_fwd_decode_partial(
-        num_heads,
-        dim,
-        tail_dim,
-        topk,
-        kv_group=kv_group,
-        sm_scale=sm_scale,
-        is_causal=is_causal,
-        block_I=block_I,
-        inner_iter=tile_count // split_kv,
-        num_stages=num_stages,
-        threads=threads,
-        heads_per_block=heads_per_block,
+    device = _sparse_compile_device()
+    partial_kernel = _compile_sparse_candidate(
+        sparse_mla_fwd_decode_partial, device, (num_heads, dim, tail_dim, topk),
+        tuple(dict(kv_group=kv_group, sm_scale=sm_scale, is_causal=is_causal,
+                   block_I=block_I, inner_iter=topk // block_I // split_kv,
+                   num_stages=num_stages, threads=threads,
+                   heads_per_block=heads_per_block).items()),
     )
-    combine_kernel = sparse_mla_fwd_decode_combine(
-        num_heads,
-        dim,
-        split_kv * block_I,
-        head_per_block=combine_heads_per_block,
-        block_I=block_I,
-        threads=threads,
+    if partial_kernel is None:
+        return _make_sparse_fallback(config, is_causal)
+    combine_kernel = _compile_sparse_candidate(
+        sparse_mla_fwd_decode_combine, device, (num_heads, dim, split_kv * block_I),
+        tuple(dict(head_per_block=combine_heads_per_block, block_I=block_I,
+                   threads=threads).items()),
     )
-    return _SparseAttentionV1SplitKV(partial_kernel, combine_kernel)
+    if combine_kernel is None:
+        return _make_sparse_fallback(config, is_causal)
+    kernel = _wrap_sparse_splitkv(partial_kernel, combine_kernel, config, device)
+    if not hasattr(kernel, "schedule"):
+        kernel.schedule = dict(
+            block_I=block_I, split_kv=split_kv, inner_iter=topk // block_I // split_kv,
+            num_stages=num_stages, threads=threads, heads_per_block=heads_per_block,
+            combine_heads_per_block=combine_heads_per_block,
+        )
+    return kernel
 
 
 _SPLITKV_STAGE2_SHARED_MEMORY_BYTES = 72 * 1024
@@ -1222,6 +1512,53 @@ def _select_splitkv_num_stages():
         2 if shared_memory_limit >= _SPLITKV_STAGE2_SHARED_MEMORY_BYTES else 1
     )
     return num_stages, shared_memory_limit
+
+
+@lru_cache(maxsize=16)
+def _supports_tuned_splitkv_schedule(device):
+    """Match the measured warp layout and block resources, not product names.
+
+    The schedule uses 128/256-thread blocks on 64-lane warps. AP count
+    affects occupancy, but is not a kernel validity constraint.
+    """
+    if device is None:
+        return False
+    try:
+        properties = torch.cuda.get_device_properties(device)
+        return (properties.warp_size == 64
+                and properties.max_threads_per_block >= 256
+                and properties.shared_memory_per_block >= 128 * 1024)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        # Unknown capabilities retain the default schedule and fallback paths.
+        return False
+
+
+def _select_splitkv_schedule(heads, dim, tail, topk, mode, query_len):
+    stages, shared_memory_limit = _select_splitkv_num_stages()
+    split = 11 if mode == "decode" else 2
+    combine_heads = min(16, heads)
+    if (heads in (4, 8, 16, 32, 64) and dim == 512 and tail == 0 and topk == 2112
+            and _supports_tuned_splitkv_schedule(_sparse_compile_device())):
+        if heads <= 16:
+            # The 16-head tile favors one pipeline stage on C600-U.
+            stages = 1
+            if mode == "decode":
+                split = 33 if query_len == 1 else 22
+                combine_heads = 1
+        elif mode == "decode":
+            # Keep two stages for the 32-head tile. As S grows, query blocks
+            # provide parallelism and fewer KV splits reduce partial buffers.
+            if query_len == 1:
+                split = 22 if heads == 32 else 11
+                combine_heads = 1
+            elif query_len >= 16:
+                # H64 already has two head blocks per query; H32 needs more
+                # KV parallelism until S=64 to avoid a regression near S=33.
+                six_split_max_s = 63 if heads == 32 else 32
+                split = 6 if query_len <= six_split_max_s else 2
+        # Keep two prefill splits to bound temporary buffers for large S.
+    return dict(num_stages=stages, split_kv=split,
+                combine_heads_per_block=combine_heads), shared_memory_limit
 
 
 @functools.cache
@@ -1245,11 +1582,14 @@ def sparse_attention_fwd_kernel_v1_splitkv_decode(
     sm_scale=None,
     is_causal=True,
     return_lse=False,
+    query_len=1,
 ):
-    """Decode-tuned Split-KV factory for the validated H64/D512/TopK2112 path."""
+    """Decode schedule with automatic head tiling and generic fallback."""
 
-    num_stages, shared_memory_limit = _select_splitkv_num_stages()
-    _log_splitkv_schedule("decode", num_stages, shared_memory_limit)
+    schedule, shared_memory_limit = _select_splitkv_schedule(
+        num_heads, dim, tail_dim, topk, "decode", query_len
+    )
+    num_stages = schedule["num_stages"]
     kernel = sparse_attention_fwd_kernel_v1_splitkv(
         num_heads,
         dim,
@@ -1259,15 +1599,16 @@ def sparse_attention_fwd_kernel_v1_splitkv_decode(
         sm_scale=sm_scale,
         is_causal=is_causal,
         block_I=32,
-        num_stages=num_stages,
-        threads=256,
-        heads_per_block=32,
-        split_kv=11,
-        combine_heads_per_block=16,
+        **schedule,
         return_lse=return_lse,
     )
-    kernel.selected_num_stages = num_stages
-    kernel.device_shared_memory_per_block = shared_memory_limit
+    if isinstance(kernel, _SparseAttentionV1SplitKV):
+        kernel.selected_num_stages = num_stages
+        kernel.device_shared_memory_per_block = shared_memory_limit
+        _log_splitkv_schedule("decode", num_stages, shared_memory_limit)
+    else:
+        mode = "decode-v1-fallback" if kernel.kernel is not None else "decode-generic-fallback"
+        _log_splitkv_schedule(mode, 1 if kernel.kernel is not None else 0, shared_memory_limit)
     return kernel
 
 
@@ -1281,11 +1622,14 @@ def sparse_attention_fwd_kernel_v1_splitkv_prefill(
     sm_scale=None,
     is_causal=True,
     return_lse=False,
+    query_len=129,
 ):
-    """Prefill-tuned Split-KV factory for the validated H64/D512/TopK2112 path."""
+    """Prefill schedule with automatic head tiling and generic fallback."""
 
-    num_stages, shared_memory_limit = _select_splitkv_num_stages()
-    _log_splitkv_schedule("prefill", num_stages, shared_memory_limit)
+    schedule, shared_memory_limit = _select_splitkv_schedule(
+        num_heads, dim, tail_dim, topk, "prefill", query_len
+    )
+    num_stages = schedule["num_stages"]
     kernel = sparse_attention_fwd_kernel_v1_splitkv(
         num_heads,
         dim,
@@ -1295,15 +1639,16 @@ def sparse_attention_fwd_kernel_v1_splitkv_prefill(
         sm_scale=sm_scale,
         is_causal=is_causal,
         block_I=32,
-        num_stages=num_stages,
-        threads=256,
-        heads_per_block=32,
-        split_kv=2,
-        combine_heads_per_block=16,
+        **schedule,
         return_lse=return_lse,
     )
-    kernel.selected_num_stages = num_stages
-    kernel.device_shared_memory_per_block = shared_memory_limit
+    if isinstance(kernel, _SparseAttentionV1SplitKV):
+        kernel.selected_num_stages = num_stages
+        kernel.device_shared_memory_per_block = shared_memory_limit
+        _log_splitkv_schedule("prefill", num_stages, shared_memory_limit)
+    else:
+        mode = "prefill-v1-fallback" if kernel.kernel is not None else "prefill-generic-fallback"
+        _log_splitkv_schedule(mode, 1 if kernel.kernel is not None else 0, shared_memory_limit)
     return kernel
 
 
@@ -1612,12 +1957,25 @@ def tilelang_sparse_fwd(
             sm_scale=sm_scale, d_v=d_v, return_lse=return_lse,
         )
 
-    assert q.dim() == 3 and kv.dim() == 3 and indices.dim() == 3
+    _validate_sparse_inputs(q, kv, indices, d_v)
+    if not math.isfinite(sm_scale):
+        raise ValueError("sm_scale must be finite")
     num_heads = q.shape[1]
     dim = q.shape[2]
     tail_dim = dim - d_v
     topk = indices.shape[-1]
-    assert topk % 64 == 0, "topk must be padded to a multiple of 64"
+    kv_group = kv.shape[1]
+    config = (num_heads, d_v, tail_dim, topk, kv_group, sm_scale, return_lse)
+    generic_required = (
+        q.shape[0] == 0 or topk == 0 or topk % 64 != 0 or kv_group != 1 or sm_scale <= 0
+        or (not _is_hip and not _can_use_sparse_kernels(q, kv, indices))
+    )
+    if generic_required:
+        lse = torch.empty((1, q.shape[0], num_heads), dtype=torch.float32, device=q.device)
+        out = _SparseAttentionGeneric(config)(
+            q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0), lse
+        )
+        return (out, lse) if return_lse else out
 
     if _is_hip:
         assert not return_lse, "tilelang HIP sparse fwd does not return LSE"
@@ -1672,44 +2030,20 @@ def tilelang_sparse_fwd(
         )
         out = kernel_combine(partial_o_batched, partial_lse_batched)
     else:
-        if tail_dim == 0 and not return_lse:
-            # GLM5 decode (including MTP6 * batch) uses up to 128 query tokens;
-            # prefill starts at 1K in the validated workload.  Route the public
-            # SGLang entry to the matching Split-KV schedule so replacing this
-            # file is sufficient and callers do not need a second integration
-            # change.  Each factory also selects S1/S2 from the device's
-            # per-block shared-memory limit.
+        if tail_dim == 0:
             kernel_factory = (
                 sparse_attention_fwd_kernel_v1_splitkv_decode
                 if q.shape[0] <= _SPLITKV_DECODE_MAX_QUERY_TOKENS
                 else sparse_attention_fwd_kernel_v1_splitkv_prefill
             )
-        else:
-            # Split-KV currently supports only tail_dim=0 and does not expose
-            # LSE, so retain the original implementations for other contracts.
-            kernel_factory = (
-                sparse_attention_fwd_kernel_v1
-                if tail_dim == 0
-                else sparse_attention_fwd_kernel_v2
+            kernel = kernel_factory(
+                num_heads, d_v, tail_dim, topk, sm_scale=sm_scale, return_lse=return_lse,
+                query_len=q.shape[0],
             )
-        # logger.info(f"f:{kernel}, args:{}")
-        # logger.info(
-        #     "sparse fwd: %s",
-        #     {
-        #         "kernel": getattr(
-        #             kernel_factory, "__name__", repr(kernel_factory)
-        #         ),
-        #         "num_heads": num_heads,
-        #         "d_v": d_v,
-        #         "tail_dim": tail_dim,
-        #         "topk": topk,
-        #         "sm_scale": sm_scale,
-        #         "return_lse": return_lse,
-        #     },
-        # )
-        kernel = kernel_factory(
-            num_heads, d_v, tail_dim, topk, sm_scale=sm_scale, return_lse=return_lse
-        )
+        else:
+            # v2 assumes fixed tail/load tiles and does not handle all-padding
+            # rows. Use the guarded v1 path or generic forward for these shapes.
+            kernel = _make_sparse_fallback(config)
         # Caller-allocated LSE (in-place kernel arg): written only by kernels
         # traced with return_lse=True, but the prim_func signature always has it.
         lse = torch.empty(

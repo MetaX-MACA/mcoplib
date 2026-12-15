@@ -2,11 +2,18 @@
 #include <torch/csrc/stable/tensor.h>
 #include "quantization/w8a8/per_token_group_quant_8bit.h"
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 void per_token_group_quant_int8(const torch::stable::Tensor& input,
                                 torch::stable::Tensor& output_q,
                                 torch::stable::Tensor& output_s,
                                 int64_t group_size, double eps, double int8_min,
                                 double int8_max) {
+  DEBUG_TRACE_PARAMS(input, output_q, output_s, group_size, eps, int8_min,
+                     int8_max);
+  DEBUG_DUMP_PARAMS(input, output_q, output_s, group_size, eps, int8_min,
+                    int8_max);
   per_token_group_quant_8bit(input, output_q, output_s, group_size, eps,
                              int8_min, int8_max);
 }

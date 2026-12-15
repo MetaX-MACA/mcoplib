@@ -1,3 +1,4 @@
+#include "torch_utils.h"
 /*
  * SPDX-License-Identifier: Apache-2.0
  * SPDX-FileCopyrightText: Copyright contributors to the vLLM project
@@ -11,11 +12,6 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <type_traits>
-
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <torch/cuda.h>
-
 #include "cuda_compat.h"
 #include "dispatch_utils.h"
 #include "type_convert.cuh"
@@ -23,13 +19,16 @@
 #ifndef FINAL_MASK
   #define FINAL_MASK 0xffffffffu
 #endif
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 namespace vllm {
 namespace deepseek_v4_fused_ops {
 
 namespace {
 inline int getSMVersion() {
-  auto* props = at::cuda::getCurrentDeviceProperties();
+  auto* props = get_device_prop();
   return props->major * 10 + props->minor;
 }
 }  // namespace
@@ -78,7 +77,7 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeInsertKernel(
     int const
         kv_block_stride) {  // elements per paged-cache block (bf16 elements)
 #if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
-  if constexpr (std::is_same_v<scalar_t_in, c10::BFloat16>) {
+  if constexpr (std::is_same_v<scalar_t_in, torch::headeronly::BFloat16>) {
     return;
   } else {
 #endif
@@ -289,29 +288,31 @@ void launchFusedDeepseekV4QNormRopeKVRopeInsert(
 // Torch op wrapper
 // ────────────────────────────────────────────────────────────────────────────
 void fused_deepseek_v4_qnorm_rope_kv_rope_insert(
-    torch::Tensor& q,         // [N, H, 512] bf16, in place
-    torch::Tensor const& kv,  // [N, 512] bf16 (read-only)
-    torch::Tensor& k_cache,   // [num_blocks, block_stride_elements] bf16
-    torch::Tensor const& slot_mapping,   // [N] int64
-    torch::Tensor const& position_ids,   // [N] int64
-    torch::Tensor const& cos_sin_cache,  // [max_pos, rope_dim] fp32
+    torch::stable::Tensor& q,         // [N, H, 512] bf16, in place
+    torch::stable::Tensor const& kv,  // [N, 512] bf16 (read-only)
+    torch::stable::Tensor& k_cache,   // [num_blocks, block_stride_elements] bf16
+    torch::stable::Tensor const& slot_mapping,   // [N] int64
+    torch::stable::Tensor const& position_ids,   // [N] int64
+    torch::stable::Tensor const& cos_sin_cache,  // [max_pos, rope_dim] fp32
     double eps, int64_t cache_block_size) {
-  TORCH_CHECK(q.is_cuda() && q.is_contiguous(), "q must be contiguous CUDA");
-  TORCH_CHECK(kv.is_cuda() && kv.is_contiguous(), "kv must be contiguous CUDA");
-  TORCH_CHECK(k_cache.is_cuda(), "k_cache must be CUDA");
-  TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.dtype() == torch::kInt64,
+  DEBUG_TRACE_PARAMS(q, kv, k_cache, slot_mapping, position_ids, cos_sin_cache, eps, cache_block_size);
+  DEBUG_DUMP_PARAMS(q, kv, k_cache, slot_mapping, position_ids, cos_sin_cache, eps, cache_block_size);
+  STD_TORCH_CHECK(q.is_cuda() && q.is_contiguous(), "q must be contiguous CUDA");
+  STD_TORCH_CHECK(kv.is_cuda() && kv.is_contiguous(), "kv must be contiguous CUDA");
+  STD_TORCH_CHECK(k_cache.is_cuda(), "k_cache must be CUDA");
+  STD_TORCH_CHECK(slot_mapping.is_cuda() && slot_mapping.scalar_type() == torch::headeronly::ScalarType::Long,
               "slot_mapping must be int64 CUDA");
-  TORCH_CHECK(position_ids.is_cuda() && position_ids.dtype() == torch::kInt64,
+  STD_TORCH_CHECK(position_ids.is_cuda() && position_ids.scalar_type() == torch::headeronly::ScalarType::Long,
               "position_ids must be int64 CUDA");
-  TORCH_CHECK(cos_sin_cache.is_cuda(), "cos_sin_cache must be CUDA");
-  TORCH_CHECK(q.dim() == 3 && q.size(2) == 512, "q shape [N, H, 512]");
-  TORCH_CHECK(kv.dim() == 2 && kv.size(1) == 512, "kv shape [N, 512]");
-  TORCH_CHECK(q.dtype() == kv.dtype(), "q and kv dtype must match");
-  TORCH_CHECK(k_cache.dtype() == q.dtype(),
+  STD_TORCH_CHECK(cos_sin_cache.is_cuda(), "cos_sin_cache must be CUDA");
+  STD_TORCH_CHECK(q.dim() == 3 && q.size(2) == 512, "q shape [N, H, 512]");
+  STD_TORCH_CHECK(kv.dim() == 2 && kv.size(1) == 512, "kv shape [N, 512]");
+  STD_TORCH_CHECK(q.scalar_type() == kv.scalar_type(), "q and kv dtype must match");
+  STD_TORCH_CHECK(k_cache.scalar_type() == q.scalar_type(),
               "k_cache dtype must match q/kv (bfloat16)");
-  TORCH_CHECK(cos_sin_cache.dtype() == torch::kFloat32,
+  STD_TORCH_CHECK(cos_sin_cache.scalar_type() == torch::headeronly::ScalarType::Float,
               "cos_sin_cache must be float32");
-  TORCH_CHECK(k_cache.dim() == 2,
+  STD_TORCH_CHECK(k_cache.dim() == 2,
               "k_cache shape [num_blocks, block_stride_elements]");
 
   int const num_tokens_full = static_cast<int>(q.size(0));
@@ -320,20 +321,20 @@ void fused_deepseek_v4_qnorm_rope_kv_rope_insert(
   int const cache_block_size_i = static_cast<int>(cache_block_size);
   int const kv_block_stride = static_cast<int>(k_cache.stride(0));
 
-  at::cuda::OptionalCUDAGuard device_guard(device_of(q));
-  auto stream = at::cuda::getCurrentCUDAStream();
+  OptionalStableDeviceGuard device_guard(q.device());
+  auto stream = get_current_cuda_stream();
 
   VLLM_DISPATCH_HALF_TYPES(
       q.scalar_type(), "fused_deepseek_v4_qnorm_rope_kv_insert", [&] {
         using qkv_scalar_t = scalar_t;
         vllm::deepseek_v4_fused_ops::launchFusedDeepseekV4QNormRopeKVRopeInsert<
             qkv_scalar_t>(
-            reinterpret_cast<qkv_scalar_t*>(q.data_ptr()),
-            reinterpret_cast<qkv_scalar_t const*>(kv.data_ptr()),
-            reinterpret_cast<qkv_scalar_t*>(k_cache.data_ptr()),
-            reinterpret_cast<int64_t const*>(slot_mapping.data_ptr()),
-            reinterpret_cast<int64_t const*>(position_ids.data_ptr()),
-            cos_sin_cache.data_ptr<float>(), static_cast<float>(eps),
+            reinterpret_cast<qkv_scalar_t*>(q.mutable_data_ptr()),
+            reinterpret_cast<qkv_scalar_t const*>(kv.mutable_data_ptr()),
+            reinterpret_cast<qkv_scalar_t*>(k_cache.mutable_data_ptr()),
+            reinterpret_cast<int64_t const*>(slot_mapping.mutable_data_ptr()),
+            reinterpret_cast<int64_t const*>(position_ids.mutable_data_ptr()),
+            cos_sin_cache.mutable_data_ptr<float>(), static_cast<float>(eps),
             num_tokens_full, num_tokens_insert, num_heads_q, cache_block_size_i,
             kv_block_stride, stream);
       });

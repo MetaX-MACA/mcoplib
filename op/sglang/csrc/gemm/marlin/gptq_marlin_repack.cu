@@ -1,4 +1,6 @@
 #include "marlin.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace marlin {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -253,6 +255,8 @@ __global__ void gptq_marlin_repack_kernel(
 
 torch::Tensor
 gptq_marlin_repack(torch::Tensor& b_q_weight, torch::Tensor& perm, int64_t size_k, int64_t size_n, int64_t num_bits) {
+  DEBUG_TRACE_PARAMS(b_q_weight, perm, size_k, size_n, num_bits);
+  DEBUG_DUMP_PARAMS(b_q_weight, perm, size_k, size_n, num_bits);
   // Verify compatibility with marlin tile of 16x64
   TORCH_CHECK(
       size_k % marlin::tile_k_size == 0,

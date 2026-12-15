@@ -140,7 +140,7 @@ def check_24(w, num_rows_to_sample=50, _verbose=False):
     total_segments = 0
     non_24_segments = 0
     for i in sampled_row_idxs:
-        for j in range(0, num_cols - BLOCK_SIZE, BLOCK_SIZE):
+        for j in range(0, num_cols - BLOCK_SIZE + 1, BLOCK_SIZE):
             total_segments += 1
             block = w[i, j:j + BLOCK_SIZE]
             num_nonzero = torch.count_nonzero(block)

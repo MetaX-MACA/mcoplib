@@ -1,22 +1,28 @@
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/util/Optional.h>
+#include "torch_utils.h"
 
 #include "cuda_utils.h"
 #include "cuda_compat.h"
+#include "torch_utils.h"
+#include "core/utils.hpp"
 #include "dispatch_utils.h"
 #include "quantization/vectorization_utils.cuh"
+#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100
+  #include "nvfp4_ds_mla_cache.h"
+#endif
 
 #include "quantization/w8a8/fp8/metax/quant_utils.cuh"
 #include "concat_mla_q.cuh"
-#include <c10/util/Float8_e4m3fn.h>
+#include <torch/headeronly/util/Float8_e4m3fn.h>
+#include <torch/headeronly/util/Float8_e5m2.h>
 #include <algorithm>
 #include <cassert>
 #include <map>
 #include <cfloat>
+#include <type_traits>
+#include <cstdlib>
 #include <vector>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #if defined(__gfx942__)
 constexpr float kFp8ScaleDivisor = 224.f;
@@ -24,13 +30,15 @@ constexpr float kFp8ScaleDivisor = 224.f;
 constexpr float kFp8ScaleDivisor = 448.f;
 #endif
 
-void swap_blocks(torch::Tensor& src, torch::Tensor& dst,
-                 const torch::Tensor& block_mapping) {
-  torch::Device src_device = src.device();
-  torch::Device dst_device = dst.device();
+void swap_blocks(torch::stable::Tensor& src, torch::stable::Tensor& dst,
+                 const torch::stable::Tensor& block_mapping) {
+  DEBUG_TRACE_PARAMS(src, dst, block_mapping);
+  DEBUG_DUMP_PARAMS(src, dst, block_mapping);
+  torch::stable::Device src_device = src.device();
+  torch::stable::Device dst_device = dst.device();
   cudaMemcpyKind memcpy_type;
   if (src_device.is_cuda() && dst_device.is_cuda()) {
-    TORCH_CHECK(src_device.index() == dst_device.index(),
+    STD_TORCH_CHECK(src_device.index() == dst_device.index(),
                 "src and dst must be on the same GPU");
     memcpy_type = cudaMemcpyDeviceToDevice;
   } else if (src_device.is_cuda() && dst_device.is_cpu()) {
@@ -38,13 +46,13 @@ void swap_blocks(torch::Tensor& src, torch::Tensor& dst,
   } else if (src_device.is_cpu() && dst_device.is_cuda()) {
     memcpy_type = cudaMemcpyHostToDevice;
   } else {
-    TORCH_CHECK(false, "Invalid device combination");
+    STD_TORCH_CHECK(false, "Invalid device combination");
   }
 
   // NOTE(youkaichao): keep in mind that `block_mapping` should be
   // a cpu tensor, otherwise every `item` call will require a gpu-cpu
   // synchronization.
-  TORCH_CHECK(block_mapping.device().is_cpu(), "block_mapping must be on CPU");
+  STD_TORCH_CHECK(block_mapping.device().is_cpu(), "block_mapping must be on CPU");
 
   char* src_ptr = static_cast<char*>(src.data_ptr());
   char* dst_ptr = static_cast<char*>(dst.data_ptr());
@@ -53,14 +61,22 @@ void swap_blocks(torch::Tensor& src, torch::Tensor& dst,
   // alignment reasons, we assume the blocks data (inclusive of any padding)
   // is contiguous in memory
   const int64_t block_size_in_bytes = src.element_size() * src.stride(0);
-  const at::cuda::OptionalCUDAGuard device_guard(
+  const OptionalStableDeviceGuard device_guard(
       src_device.is_cuda() ? src_device : dst_device);
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = ::get_current_cuda_stream();
   // NOTE(woosuk): This can be slow if the number of blocks is large.
   const int64_t num_blocks = block_mapping.size(0);
   for (size_t i = 0; i < num_blocks; i++) {
-    int64_t src_block_number = block_mapping[i][0].item<int64_t>();
-    int64_t dst_block_number = block_mapping[i][1].item<int64_t>();
+    auto src_block = torch::stable::select(
+        torch::stable::select(block_mapping, 0, i), 0, 0);
+    int64_t src_block_number;
+    TORCH_ERROR_CODE_CHECK(aoti_torch_item_int64(
+        src_block.get(), &src_block_number));
+    auto dst_block = torch::stable::select(
+        torch::stable::select(block_mapping, 0, i), 0, 1);
+    int64_t dst_block_number;
+    TORCH_ERROR_CODE_CHECK(aoti_torch_item_int64(
+        dst_block.get(), &dst_block_number));
     int64_t src_offset = src_block_number * block_size_in_bytes;
     int64_t dst_offset = dst_block_number * block_size_in_bytes;
     cudaMemcpyAsync(dst_ptr + dst_offset, src_ptr + src_offset,
@@ -68,20 +84,45 @@ void swap_blocks(torch::Tensor& src, torch::Tensor& dst,
   }
 }
 
-void swap_blocks_batch(const torch::Tensor& src_ptrs,
-                       const torch::Tensor& dst_ptrs,
-                       const torch::Tensor& sizes,
+namespace {
+// ROCm hipMemcpyBatchAsync faults for count > 8192 (MI350X/gfx950), so chunk
+// at that ceiling.
+#if defined(USE_ROCM)
+constexpr int64_t kRocmDefaultMaxBatchDescriptors = 8192;
+#endif
+
+constexpr const char* kMaxBatchDescriptorsEnv =
+    "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS";
+
+// Max copy descriptors per batch-memcpy call (0 = unlimited). ROCm caps and
+// chunks; CUDA is uncapped. The env var (>0) overrides on any platform.
+int64_t resolve_max_batch_descriptors() {
+  static const int64_t cached = []() -> int64_t {
+    const char* val = std::getenv(kMaxBatchDescriptorsEnv);
+    const int64_t override_val = val ? std::atoll(val) : 0;
+    if (override_val > 0) return override_val;
+    return 0;
+  }();
+  return cached;
+}
+}  // namespace
+
+void swap_blocks_batch(const torch::stable::Tensor& src_ptrs,
+                       const torch::stable::Tensor& dst_ptrs,
+                       const torch::stable::Tensor& sizes,
                        bool is_src_access_order_any) {
-  TORCH_CHECK(src_ptrs.device().is_cpu(), "src_ptrs must be on CPU");
-  TORCH_CHECK(dst_ptrs.device().is_cpu(), "dst_ptrs must be on CPU");
-  TORCH_CHECK(sizes.device().is_cpu(), "sizes must be on CPU");
-  TORCH_CHECK(src_ptrs.dtype() == torch::kInt64, "src_ptrs must be int64");
-  TORCH_CHECK(dst_ptrs.dtype() == torch::kInt64, "dst_ptrs must be int64");
-  TORCH_CHECK(sizes.dtype() == torch::kInt64, "sizes must be int64");
+  DEBUG_TRACE_PARAMS(src_ptrs, dst_ptrs, sizes, is_src_access_order_any);
+  DEBUG_DUMP_PARAMS(src_ptrs, dst_ptrs, sizes, is_src_access_order_any);
+  STD_TORCH_CHECK(src_ptrs.device().is_cpu(), "src_ptrs must be on CPU");
+  STD_TORCH_CHECK(dst_ptrs.device().is_cpu(), "dst_ptrs must be on CPU");
+  STD_TORCH_CHECK(sizes.device().is_cpu(), "sizes must be on CPU");
+  STD_TORCH_CHECK(src_ptrs.scalar_type() == torch::headeronly::ScalarType::Long, "src_ptrs must be int64");
+  STD_TORCH_CHECK(dst_ptrs.scalar_type() == torch::headeronly::ScalarType::Long, "dst_ptrs must be int64");
+  STD_TORCH_CHECK(sizes.scalar_type() == torch::headeronly::ScalarType::Long, "sizes must be int64");
 
   const int64_t n = src_ptrs.size(0);
-  TORCH_CHECK(dst_ptrs.size(0) == n, "dst_ptrs length must match src_ptrs");
-  TORCH_CHECK(sizes.size(0) == n, "sizes length must match src_ptrs");
+  STD_TORCH_CHECK(dst_ptrs.size(0) == n, "dst_ptrs length must match src_ptrs");
+  STD_TORCH_CHECK(sizes.size(0) == n, "sizes length must match src_ptrs");
 
   if (n == 0) return;
 
@@ -89,7 +130,7 @@ void swap_blocks_batch(const torch::Tensor& src_ptrs,
   int64_t* dst_data = dst_ptrs.mutable_data_ptr<int64_t>();
   int64_t* size_data = sizes.mutable_data_ptr<int64_t>();
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   // Use cuMemcpyBatchAsync / hipMemcpyBatchAsync to submit all copies in a
   // single driver call, amortizing per-copy submission overhead. int64_t
@@ -131,30 +172,63 @@ void swap_blocks_batch(const torch::Tensor& src_ptrs,
                               : CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
     size_t attrs_idx = 0;
     size_t fail_idx = 0;
-    CUresult result = batch_fn(reinterpret_cast<CUdeviceptr*>(dst_data),
-                               reinterpret_cast<CUdeviceptr*>(src_data),
-                               reinterpret_cast<size_t*>(size_data),
-                               static_cast<size_t>(n), &attr, &attrs_idx, 1,
-                               &fail_idx, static_cast<CUstream>(stream));
-    TORCH_CHECK(result == CUDA_SUCCESS, "cuMemcpyBatchAsync failed at index ",
-                fail_idx, " with error ", result);
+    // Uncapped on CUDA (max_desc == 0 -> single call) unless overridden by
+    // VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS; chunk to honor the override.
+    const int64_t max_desc = resolve_max_batch_descriptors();
+    const int64_t step = max_desc <= 0 ? n : max_desc;
+    for (int64_t off = 0; off < n; off += step) {
+      const int64_t cnt = std::min(step, n - off);
+      CUresult result = batch_fn(reinterpret_cast<CUdeviceptr*>(dst_data + off),
+                                 reinterpret_cast<CUdeviceptr*>(src_data + off),
+                                 reinterpret_cast<size_t*>(size_data + off),
+                                 static_cast<size_t>(cnt), &attr, &attrs_idx, 1,
+                                 &fail_idx, static_cast<CUstream>(stream));
+      STD_TORCH_CHECK(result == CUDA_SUCCESS,
+                      "cuMemcpyBatchAsync failed at index ", fail_idx,
+                      " with error ", result);
+    }
     return;
   }
 #elif defined(USE_ROCM) && defined(HIP_VERSION) && HIP_VERSION >= 70100000
-  // ROCm 7.1+ exposes hipMemcpyBatchAsync. The 7.2.1 implementation early-
-  // returns hipErrorNotSupported whenever numAttrs > 0 (see ROCm/clr @
-  // rocm-7.2.1 hipamd/src/hip_memory.cpp:2819-2822), so call with
-  // numAttrs=0.
+  // ROCm 7.1+ exposes hipMemcpyBatchAsync. ROCm 7.2.1-7.2.3 early-return
+  // hipErrorNotSupported whenever numAttrs > 0 (see ROCm/clr @ rocm-7.2.1
+  // hipamd/src/hip_memory.cpp:2819-2822), so those releases must call with
+  // numAttrs=0. ROCm 7.13+ accepts numAttrs > 0.
+  // rocm-7.14+ has better performance.
   {
     hipMemcpyAttributes attr = {};
     size_t attrs_idx = 0;
     size_t fail_idx = 0;
-    hipError_t result = hipMemcpyBatchAsync(
-        reinterpret_cast<void**>(dst_data), reinterpret_cast<void**>(src_data),
-        reinterpret_cast<size_t*>(size_data), static_cast<size_t>(n), &attr,
-        &attrs_idx, 0, &fail_idx, static_cast<hipStream_t>(stream));
-    TORCH_CHECK(result == hipSuccess, "hipMemcpyBatchAsync failed at index ",
-                fail_idx, " with error ", result);
+    size_t num_attrs = 0;
+  #if HIP_VERSION >= 71300000
+    static const bool runtime_accepts_attrs = []() {
+      int runtime_version = 0;
+      return hipRuntimeGetVersion(&runtime_version) == hipSuccess &&
+             runtime_version >= 71300000;
+    }();
+    if (runtime_accepts_attrs) {
+      attr.srcAccessOrder = is_src_access_order_any
+                                ? hipMemcpySrcAccessOrderAny
+                                : hipMemcpySrcAccessOrderStream;
+      num_attrs = 1;
+    }
+  #endif
+    // hipMemcpyBatchAsync faults (GPU memory access fault) above 8192
+    // descriptors/call on ROCm 7.15, so chunk the batch at the resolved cap.
+    const int64_t max_desc = resolve_max_batch_descriptors();
+    const int64_t step = max_desc <= 0 ? n : max_desc;
+    for (int64_t off = 0; off < n; off += step) {
+      const int64_t cnt = std::min(step, n - off);
+      hipError_t result = hipMemcpyBatchAsync(
+          reinterpret_cast<void**>(dst_data + off),
+          reinterpret_cast<void**>(src_data + off),
+          reinterpret_cast<size_t*>(size_data + off), static_cast<size_t>(cnt),
+          &attr, &attrs_idx, num_attrs, &fail_idx,
+          static_cast<hipStream_t>(stream));
+      STD_TORCH_CHECK(result == hipSuccess,
+                      "hipMemcpyBatchAsync failed at index ", fail_idx,
+                      " with error ", result);
+    }
     return;
   }
 #endif
@@ -186,7 +260,7 @@ namespace vllm {
 // bytes as a uint32. Verified bit-identical (8192 varied values incl. 0,
 // subnormals, +-500 saturation) to the MACA-vetted __cvt_rn_satfinite_e4m3x2_f32
 // helper, which is what torch's `.to(float8_e4m3fn)` lowers to on this backend.
-// Replaces the per-element software c10::Float8_e4m3fn narrowing that made the
+// Replaces the per-element software torch::headeronly::Float8_e4m3fn narrowing that made the
 // fp8 store compute-bound (fp8 ~289 vs int8 ~417 GB/s at identical traffic).
 __device__ __forceinline__ uint32_t rc_pack4_fp8_e4m3(float a, float b, float c,
                                                        float d) {
@@ -217,14 +291,44 @@ struct CopyWithScaleOp {
       q = min(q, 127);
       q = max(q, -127);
       dst = static_cast<OutT>(q);
-    } else {
+    } else if constexpr (kv_dt == Fp8KVCacheDataType::kFp8E4M3) {
       // fp8 e4m3: clamp to representable range then narrow.
       float f = static_cast<float>(src) * inv_scale;
       f = fminf(fmaxf(f, -448.f), 448.f);
-      dst = static_cast<OutT>(c10::Float8_e4m3fn(f).x);
+      dst = static_cast<OutT>(torch::headeronly::Float8_e4m3fn(f).x);
+    } else {
+      // fp8 e5m2: same contract, but with e5m2's five exponent bits, so the
+      // finite range is +-57344 and the codes are e5m2, not e4m3. Writing e4m3
+      // bytes into an e5m2 cache makes the reader decode a different value.
+      float f = static_cast<float>(src) * inv_scale;
+      f = fminf(fmaxf(f, -57344.f), 57344.f);
+      dst = static_cast<OutT>(torch::headeronly::Float8_e5m2(f).x);
     }
   }
 };
+
+// Element offset of value-cache element (head_idx, block_idx, d, block_offset).
+// Two value-cache layouts are supported:
+//   standard    : [num_blocks, num_heads, head_size, block_size]
+//                 -> d * block_size + block_offset
+//   interleaved : [num_blocks, num_heads, block_size/x, head_size, x]
+//                 (the layout the fused AITER writer/reader use)
+//                 -> (block_offset/x) * (head_size*x) + d * x + (block_offset%x)
+// In BOTH layouts consecutive block offsets at a fixed d are contiguous (+1),
+// which is what the packed uint4 value store below relies on; in the
+// interleaved layout that contiguous run wraps every x block offsets.
+__device__ __forceinline__ int64_t rc_value_cache_offset(
+    const int num_heads, const int head_size, const int block_size, const int x,
+    const int head_idx, const int64_t block_idx, const int d,
+    const int block_offset, const bool interleaved_v) {
+  const int64_t base = block_idx * (int64_t)num_heads * head_size * block_size +
+                       head_idx * (int64_t)head_size * block_size;
+  if (interleaved_v) {
+    return base + (int64_t)(block_offset / x) * head_size * x +
+           (int64_t)d * x + (block_offset % x);
+  }
+  return base + (int64_t)d * block_size + block_offset;
+}
 
 // Tile of tokens processed per thread-block by the fast SMEM-transpose path.
 #define RC_TILE_T 64
@@ -253,7 +357,7 @@ __global__ void reshape_and_cache_kernel(
     const int64_t* __restrict__ slot_mapping,
     const int key_stride, const int value_stride, const int num_heads,
     const int head_size, const int block_size, const int x,
-    const float* k_scale, const float* v_scale,
+    const float* k_scale, const float* v_scale, const bool interleaved_v,
     const int64_t total_work, const int h_block_count,
     const int num_tokens) {
   // Pass the RECIPROCAL of the per-tensor scale so the hot loop multiplies
@@ -339,12 +443,19 @@ __global__ void reshape_and_cache_kernel(
   if (fast) {
     // Precompute per-chunk contiguity + block coords once (from SMEM slots).
     // A chunk is VST tokens; slot0 % VST == 0 guarantees the uint4 store lands
-    // on a 16-byte boundary and (block_size % VST == 0) the run stays in-block.
+    // on a 16-byte boundary. The run must also stay inside one block
+    // (block_size % VST == 0) and, for the interleaved value layout
+    // ([.., block_size/x, head_size, x]), inside one x-group of block offsets
+    // (x % VST == 0) -- otherwise the wrap breaks the packed store. Uniform
+    // across the block, so hoisted out of the loop.
+    const bool pack_ok = ((block_size % VST) == 0) &&
+                         (!interleaved_v || ((x % VST) == 0));
     for (int c = tid; c < tok_chunks; c += nthreads) {
       const int t0 = c * VST;
       const int cnt = min(VST, tile_tokens - t0);
       const int64_t slot0 = s_slot[t0];
-      bool contig = (cnt == VST) && (slot0 >= 0) && ((slot0 % VST) == 0);
+      bool contig =
+          pack_ok && (cnt == VST) && (slot0 >= 0) && ((slot0 % VST) == 0);
       if (contig) {
 #pragma unroll
         for (int k = 1; k < VST; k++)
@@ -364,9 +475,8 @@ __global__ void reshape_and_cache_kernel(
       if (s_ctg[c]) {
         cache_t* dst =
             value_cache +
-            s_blk[c] * (int64_t)num_heads * head_size * block_size +
-            head_idx * (int64_t)head_size * block_size +
-            d * (int64_t)block_size + s_off[c];
+            rc_value_cache_offset(num_heads, head_size, block_size, x, head_idx,
+                                  s_blk[c], d, (int)s_off[c], interleaved_v);
         if constexpr (kv_dt == Fp8KVCacheDataType::kFp8E4M3) {
           // fp8: pack VST(=16) consecutive tokens at fixed d into one uint4 with
           // 4 hardware fp8x4 conversions (4 floats -> uint32 each), replacing 16
@@ -410,9 +520,9 @@ __global__ void reshape_and_cache_kernel(
           const int64_t block_offset = slot % block_size;
           cache_t* dst =
               value_cache +
-              block_idx * (int64_t)num_heads * head_size * block_size +
-              head_idx * (int64_t)head_size * block_size +
-              d * (int64_t)block_size + block_offset;
+              rc_value_cache_offset(num_heads, head_size, block_size, x,
+                                    head_idx, block_idx, d, (int)block_offset,
+                                    interleaved_v);
           v_op(*dst, smem[(t0 + k) * SP + d]);
         }
       }
@@ -426,10 +536,10 @@ __global__ void reshape_and_cache_kernel(
       if (slot < 0) continue;
       const int64_t block_idx = slot / block_size;
       const int64_t block_offset = slot % block_size;
-      cache_t* dst = value_cache +
-                     block_idx * (int64_t)num_heads * head_size * block_size +
-                     head_idx * (int64_t)head_size * block_size +
-                     d * (int64_t)block_size + block_offset;
+      cache_t* dst =
+          value_cache +
+          rc_value_cache_offset(num_heads, head_size, block_size, x, head_idx,
+                                block_idx, d, (int)block_offset, interleaved_v);
       v_op(*dst, value[(int64_t)(tok0 + t) * value_stride + head_idx * head_size + d]);
     }
   }
@@ -559,7 +669,121 @@ __global__ void reshape_and_cache_flash_kernel(
   }
 }
 
+// Step5 prefill: one 32-thread group per token, eight tokens per CTA. Each active
+// lane copies eight BF16 elements and packs them with the hardware E4M3
+// converter. Keep the original reciprocal/multiply/clamp order for bit parity.
+__global__ void reshape_and_cache_flash_bf16_fp8_192_kernel(
+    const __nv_bfloat16* __restrict__ key,
+    const __nv_bfloat16* __restrict__ value,
+    uint8_t* __restrict__ key_cache, uint8_t* __restrict__ value_cache,
+    const int64_t* __restrict__ slot_mapping, const int num_tokens,
+    const int64_t key_block_stride, const int64_t key_page_stride,
+    const int64_t value_block_stride, const int64_t value_page_stride,
+    const float* k_scale, const float* v_scale) {
+  const int token = blockIdx.x * 8 + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  if (token >= num_tokens || lane >= 24) return;
+  const int64_t slot = slot_mapping[token];
+  if (slot < 0) return;
+
+  const int64_t src = static_cast<int64_t>(token) * 192 + lane * 8;
+  const int64_t block_idx = slot / 16;
+  const int64_t block_offset = slot % 16;
+  const int64_t key_dst = block_idx * key_block_stride +
+                          block_offset * key_page_stride + lane * 8;
+  const int64_t value_dst = block_idx * value_block_stride +
+                            block_offset * value_page_stride + lane * 8;
+  const float ki = __builtin_mxc_rcpf(*k_scale);
+  const float vi = __builtin_mxc_rcpf(*v_scale);
+  alignas(16) __nv_bfloat16 k[8], v[8];
+  *reinterpret_cast<uint4*>(k) = *reinterpret_cast<const uint4*>(key + src);
+  *reinterpret_cast<uint4*>(v) = *reinterpret_cast<const uint4*>(value + src);
+  uint2 kp, vp;
+  kp.x = rc_pack4_fp8_e4m3(float(k[0]) * ki, float(k[1]) * ki,
+                         float(k[2]) * ki, float(k[3]) * ki);
+  kp.y = rc_pack4_fp8_e4m3(float(k[4]) * ki, float(k[5]) * ki,
+                         float(k[6]) * ki, float(k[7]) * ki);
+  vp.x = rc_pack4_fp8_e4m3(float(v[0]) * vi, float(v[1]) * vi,
+                         float(v[2]) * vi, float(v[3]) * vi);
+  vp.y = rc_pack4_fp8_e4m3(float(v[4]) * vi, float(v[5]) * vi,
+                         float(v[6]) * vi, float(v[7]) * vi);
+  *reinterpret_cast<uint2*>(key_cache + key_dst) = kp;
+  *reinterpret_cast<uint2*>(value_cache + value_dst) = vp;
+}
+
+// Asymmetric K/V head widths (vLLM 0.34). K and V are views of one packed
+// buffer, so they share a head stride and the head-contiguous path below
+// cannot apply; this kernel therefore walks heads explicitly and takes V's
+// width as its one extra argument. It is kept separate so the symmetric
+// kernel's codegen is unchanged.
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
+__global__ void reshape_and_cache_flash_kernel_asym(
+    const scalar_t* __restrict__ key,    // [num_tokens, num_heads, head_size]
+    const scalar_t* __restrict__ value,  // [num_tokens, num_heads, v_head_size]
+    // NHD or HND: [num_blocks, block_size, num_heads, head_size], addressed
+    // through the strides passed by the launcher
+    cache_t* __restrict__ key_cache,
+    cache_t* __restrict__ value_cache,         // same, with v_head_size
+    const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int64_t block_stride, const int64_t page_stride,
+    const int64_t head_stride, const int64_t key_stride,
+    const int64_t value_stride, const int num_heads, const int head_size,
+    const int v_head_size, const int block_size, const float* k_scale,
+    const float* v_scale, const int kv_scale_stride) {
+  const int64_t token_idx = blockIdx.x;
+  const int64_t slot_idx = slot_mapping[token_idx];
+  // NOTE: slot_idx can be -1 if the token is padded
+  if (slot_idx < 0) {
+    return;
+  }
+  const int64_t block_idx = slot_idx / block_size;
+  const int64_t block_offset = slot_idx % block_size;
+
+  const scalar_t* __restrict__ key_src = key + token_idx * key_stride;
+  const scalar_t* __restrict__ value_src = value + token_idx * value_stride;
+
+  cache_t* __restrict__ key_dst =
+      key_cache + block_idx * block_stride + block_offset * page_stride;
+  cache_t* __restrict__ value_dst =
+      value_cache + block_idx * block_stride + block_offset * page_stride;
+
+  constexpr int VEC_SIZE = (sizeof(scalar_t) == 2) ? 8 : 4;
+
+  const int lane = threadIdx.x & 31;     // 0..31 within warp
+  const int warp_id = threadIdx.x >> 5;  // warp index within block
+  const int warps_per_block = blockDim.x >> 5;
+
+  for (int head = warp_id; head < num_heads; head += warps_per_block) {
+    const scalar_t* __restrict__ k_src_h = key_src + head * head_size;
+    const scalar_t* __restrict__ v_src_h = value_src + head * v_head_size;
+
+    cache_t* __restrict__ k_dst_h =
+        key_dst + static_cast<int64_t>(head) * head_stride;
+    cache_t* __restrict__ v_dst_h =
+        value_dst + static_cast<int64_t>(head) * head_stride;
+
+    // CopyWithScaleOp stores the reciprocal of the dequantization scale
+    // (x * inv), matching the symmetric kernel's prologue.
+    float k_scale_val =
+        (kv_dt == Fp8KVCacheDataType::kAuto)
+            ? 0.f
+            : __builtin_mxc_rcpf(k_scale[head * kv_scale_stride]);
+    float v_scale_val =
+        (kv_dt == Fp8KVCacheDataType::kAuto)
+            ? 0.f
+            : __builtin_mxc_rcpf(v_scale[head * kv_scale_stride]);
+
+    CopyWithScaleOp<cache_t, scalar_t, kv_dt> k_op{k_scale_val};
+    CopyWithScaleOp<cache_t, scalar_t, kv_dt> v_op{v_scale_val};
+
+    vectorize_with_alignment<VEC_SIZE>(k_src_h, k_dst_h, head_size, lane, 32,
+                                       k_op);
+    vectorize_with_alignment<VEC_SIZE>(v_src_h, v_dst_h, v_head_size, lane, 32,
+                                       v_op);
+  }
+}
+
+template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt, bool skip_scale>
 __global__ void concat_and_cache_mla_kernel(
     const scalar_t* __restrict__ kv_c,  // [num_tokens, kv_lora_rank]
     const scalar_t* __restrict__ k_pe,  // [num_tokens, pe_dim]
@@ -592,6 +816,9 @@ __global__ void concat_and_cache_mla_kernel(
           block_idx * block_stride + block_offset * entry_stride + i + offset;
       if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
         dst[dst_idx] = src[src_idx];
+      } else if constexpr (skip_scale) {
+        dst[dst_idx] =
+            fp8::scaled_convert<cache_t, scalar_t, kv_dt>(src[src_idx], 1.0f);
       } else {
         dst[dst_idx] =
             fp8::scaled_convert<cache_t, scalar_t, kv_dt>(src[src_idx], *scale);
@@ -603,17 +830,55 @@ __global__ void concat_and_cache_mla_kernel(
   copy(k_pe, kv_cache, k_pe_stride, block_stride, pe_dim, kv_lora_rank);
 }
 
+__global__ void concat_and_cache_mla_int4_kernel(
+    const uint16_t* __restrict__ kv_c,  // [num_tokens, 512]
+    const uint16_t* __restrict__ k_pe,  // [num_tokens, 64]
+    uint16_t* __restrict__ kv_cache,    // [num_blocks, block_size, 576]
+    const int64_t* __restrict__ slot_mapping,  // [num_tokens]
+    const int block_stride,                    //
+    const int entry_stride,                    //
+    const int log2_block_size,                 // = log2(block_size)
+    const int block_size_mask,                 // = block_size - 1
+    const int64_t num_tokens                   //
+) {
+  const int warp = threadIdx.x >> 6;  // 0..(blockDim.x/64-1)
+  const int lane = threadIdx.x & 63;
+  const int64_t token_idx = (int64_t)blockIdx.x * (blockDim.x >> 6) + warp;
+  if (token_idx >= num_tokens) {
+    return;
+  }
+  const int slot = (int)slot_mapping[token_idx];
+  const int64_t dst_idx =
+      slot >= 0 ? (int64_t)(slot >> log2_block_size) * block_stride +
+                  (int64_t)(slot & block_size_mask) * entry_stride
+                : -1;
+
+  auto copy = [&](const uint16_t* __restrict__ src, int src_stride,
+                  int64_t tok, int64_t dst, int dst_offset) {
+    const int4 vals = *reinterpret_cast<const int4*>(
+        &src[tok * src_stride + lane * 8]);
+    *reinterpret_cast<int4*>(&kv_cache[dst + dst_offset + lane * 8]) = vals;
+  };
+  if (dst_idx >= 0) {
+    copy(kv_c, 512, token_idx, dst_idx, 0);
+    if (lane < 8) {
+      copy(k_pe, 64, token_idx, dst_idx, 512);
+    }
+  }
+}
+
 // Grouped variant of concat_and_cache_mla: inserts the context K/V for every
 // draft layer in a single launch. Grid is (num_tokens, num_layers); each layer
 // reads its own cache base pointer from kv_cache_ptrs (same pointer-array
 // pattern as copy_blocks_kernel). bf16 only, so it is a raw 16-bit copy with no
 // scaling or quantization; scalar_t is uint16_t for portability.
-template <typename scalar_t>
+template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
 __global__ void concat_and_cache_mla_grouped_kernel(
     const scalar_t* __restrict__ kv_c,  // [num_layers, num_tokens,
                                         // kv_lora_rank]
     const scalar_t* __restrict__ k_pe,  // [num_layers, num_tokens, pe_dim]
     const int64_t* __restrict__ kv_cache_ptrs,  // [num_layers]
+    const float* __restrict__ kv_scales,        // [num_layers] or nullptr
     const int64_t* __restrict__ slot_mapping,   // [num_layers, num_tokens]
     const int64_t kv_c_layer_stride, const int64_t kv_c_token_stride,
     const int64_t k_pe_layer_stride, const int64_t k_pe_token_stride,
@@ -631,12 +896,16 @@ __global__ void concat_and_cache_mla_grouped_kernel(
   const int64_t block_idx = slot_idx / block_size;
   const int64_t block_offset = slot_idx % block_size;
 
-  scalar_t* __restrict__ kv_cache =
-      reinterpret_cast<scalar_t*>(kv_cache_ptrs[layer_idx]);
+  cache_t* __restrict__ kv_cache =
+      reinterpret_cast<cache_t*>(kv_cache_ptrs[layer_idx]);
   const scalar_t* __restrict__ kv_c_layer =
       kv_c + layer_idx * kv_c_layer_stride;
   const scalar_t* __restrict__ k_pe_layer =
       k_pe + layer_idx * k_pe_layer_stride;
+  float scale = 0.0f;
+  if constexpr (kv_dt != Fp8KVCacheDataType::kAuto) {
+    scale = kv_scales[layer_idx];
+  }
 
   auto copy = [&](const scalar_t* __restrict__ src, int64_t src_token_stride,
                   int size, int offset) {
@@ -644,12 +913,28 @@ __global__ void concat_and_cache_mla_grouped_kernel(
       const int64_t src_idx = token_idx * src_token_stride + i;
       const int64_t dst_idx =
           block_idx * block_stride + block_offset * entry_stride + i + offset;
-      kv_cache[dst_idx] = src[src_idx];
+      if constexpr (kv_dt == Fp8KVCacheDataType::kAuto) {
+        kv_cache[dst_idx] = src[src_idx];
+      } else {
+        kv_cache[dst_idx] =
+            fp8::scaled_convert<cache_t, scalar_t, kv_dt>(src[src_idx], scale);
+      }
     }
   };
 
   copy(kv_c_layer, kv_c_token_stride, kv_lora_rank, 0);
   copy(k_pe_layer, k_pe_token_stride, pe_dim, kv_lora_rank);
+}
+
+// Decode one kv_c element to fp32. DISPATCH_BY_KV_CACHE_DTYPE maps fp16 to
+// uint16_t, so a plain static_cast/fabsf would treat the half bit pattern as
+// an integer and compute the wrong per-tile E4M3 scale.
+__device__ __forceinline__ float kv_elem_to_float(float v) { return v; }
+__device__ __forceinline__ float kv_elem_to_float(__nv_bfloat16 v) {
+  return __bfloat162float(v);
+}
+__device__ __forceinline__ float kv_elem_to_float(uint16_t v) {
+  return __half2float(*reinterpret_cast<const __half*>(&v));
 }
 
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
@@ -666,6 +951,7 @@ __global__ void concat_and_cache_ds_mla_kernel(
     const int kv_lora_rank,                    //
     const int pe_dim,                          //
     const int block_size,                      //
+    const bool has_rope_tail,                  //
     const float* scale                         //
 ) {
   const int64_t token_idx = blockIdx.x;
@@ -682,23 +968,28 @@ __global__ void concat_and_cache_ds_mla_kernel(
   // For the NoPE part, each tile of 128 elements is handled by half of one warp
   // (16 threads). There are 4 total tiles, so 2 warps (64 threads).
   // Lanes 0 and 16 of each warp write the scale values for that warp's tiles.
-  // The RoPE part (last 64 elements) is handled by another 1 warp (32 threads).
+  // The optional RoPE tail is handled by another 1 warp (32 threads).
   // So in total, we use 3 warps (96 threads) per block.
 
-  // Cast kv_cache to 16_bit for RoPE values
-  scalar_t* kv_cache_16bit =
-      reinterpret_cast<scalar_t*>(&kv_cache[dst_idx_start]);
-
-  // The last warp handles the RoPE part
   if (threadIdx.x >= 64) {
+    if (!has_rope_tail) {
+      return;
+    }
+    // Cast kv_cache to 16_bit for RoPE values
+    scalar_t* kv_cache_16bit =
+        reinterpret_cast<scalar_t*>(&kv_cache[dst_idx_start]);
     // Each thread handles two elements of RoPE
     const int8_t pe_idx_start = (threadIdx.x - 64) * 2;
-    const int64_t src_idx = token_idx * k_pe_stride + pe_idx_start;
-    // Vectorized load of two 16-bit values, performed as one 32-bit load
-    const int32_t vals = *reinterpret_cast<const int32_t*>(&k_pe[src_idx]);
     // RoPE values start after the packed 8-bit NoPE values and the
     // 32-bit scales
     const int64_t dst_idx = kv_lora_rank / 2 + 8 + pe_idx_start;
+    if (pe_dim == 0) {
+      *reinterpret_cast<int32_t*>(&kv_cache_16bit[dst_idx]) = 0;
+      return;
+    }
+    const int64_t src_idx = token_idx * k_pe_stride + pe_idx_start;
+    // Vectorized load of two 16-bit values, performed as one 32-bit load
+    const int32_t vals = *reinterpret_cast<const int32_t*>(&k_pe[src_idx]);
     // Vectorized store of two 16-bit values, performed as one 32-bit store
     *reinterpret_cast<int32_t*>(&kv_cache_16bit[dst_idx]) = vals;
     return;
@@ -717,19 +1008,25 @@ __global__ void concat_and_cache_ds_mla_kernel(
   const scalar_t* vals = reinterpret_cast<const scalar_t*>(&vals_i4);
 
   // Max absolute value of this thread's elements
-  float max_abs = fmaxf(fmaxf(fmaxf(fabsf(vals[0]), fabsf(vals[1])),
-                              fmaxf(fabsf(vals[2]), fabsf(vals[3]))),
-                        fmaxf(fmaxf(fabsf(vals[4]), fabsf(vals[5])),
-                              fmaxf(fabsf(vals[6]), fabsf(vals[7]))));
+  float max_abs =
+      fmaxf(fmaxf(fmaxf(fabsf(kv_elem_to_float(vals[0])),
+                        fabsf(kv_elem_to_float(vals[1]))),
+                  fmaxf(fabsf(kv_elem_to_float(vals[2])),
+                        fabsf(kv_elem_to_float(vals[3])))),
+            fmaxf(fmaxf(fabsf(kv_elem_to_float(vals[4])),
+                        fabsf(kv_elem_to_float(vals[5]))),
+                  fmaxf(fabsf(kv_elem_to_float(vals[6])),
+                        fabsf(kv_elem_to_float(vals[7])))));
 
   // Warp-level reduction to find the max absolute value in each half-warp
 #pragma unroll
   for (int offset = 8; offset > 0; offset /= 2) {
-    max_abs = fmaxf(max_abs, VLLM_SHFL_XOR_SYNC_WIDTH(max_abs, offset, 16));
+    max_abs = fmaxf(max_abs, __shfl_xor_sync(uint64_t(-1), max_abs, offset, 16));
   }
 
-  // Compute the scale for the tile
- float tile_scale = fmaxf(max_abs / kFp8ScaleDivisor, FLT_MIN);
+  // Both SM90 and SM100 readers preserve power-of-two fp32 scales exactly.
+  float tile_scale = fmaxf(max_abs / kFp8ScaleDivisor, 1e-4f);
+  tile_scale = exp2f(ceilf(log2f(tile_scale)));
 
   // The first lane of each half-warp writes the scale to kv_cache
   if ((lane_idx == 0) || (lane_idx == 16)) {
@@ -739,7 +1036,7 @@ __global__ void concat_and_cache_ds_mla_kernel(
   }
 
   // Now all threads in the block scale and write their elements
-  // NoPE data is packed in the first kv_lora_rank/2 bytes (first 256 bytes)
+  // NoPE data occupies the first kv_lora_rank bytes (512 bytes).
   const int64_t dst_idx_base = dst_idx_start + (threadIdx.x * 8);
 
   uint8_t result[8];
@@ -764,8 +1061,8 @@ __global__ void indexer_k_quant_and_cache_kernel(
     const int quant_block_size,                // quantization block size
     const int cache_block_size,                // cache block size
     const int cache_block_stride,  // stride for each block in kv_cache
-
-    const bool use_ue8m0  // use ue8m0 scale format
+    const bool use_ue8m0,    // use ue8m0 scale format
+    const bool use_mx_scale  // store the ue8m0 scale as packed MX bytes
 ) {
   constexpr int VEC_SIZE = 4;
   const int64_t token_idx = blockIdx.x;
@@ -781,12 +1078,17 @@ __global__ void indexer_k_quant_and_cache_kernel(
     return;
   }
 
-  float2 k_val = (reinterpret_cast<const float2*>(
-      k))[(token_idx * head_dim + head_dim_idx) / VEC_SIZE];
-  scalar_t* k_val_ptr = reinterpret_cast<scalar_t*>(&k_val);
+
+  using load_t = std::conditional_t<sizeof(scalar_t) == 2, float2, float4>;
+  load_t k_val = reinterpret_cast<const load_t*>(k)[
+      (token_idx * head_dim + head_dim_idx) / VEC_SIZE];
+  const scalar_t* k_val_ptr = reinterpret_cast<const scalar_t*>(&k_val);
+  float k_val_f32[VEC_SIZE];
   float amax = 0.0f;
+#pragma unroll
   for (int i = 0; i < VEC_SIZE; i++) {
-    amax = fmaxf(amax, fabsf(float(k_val_ptr[i])));
+    k_val_f32[i] = to_float(k_val_ptr[i]);
+    amax = fmaxf(amax, fabsf(k_val_f32[i]));
   }
 
   // Reduced amax
@@ -800,22 +1102,43 @@ __global__ void indexer_k_quant_and_cache_kernel(
 
   float scale = fmaxf(amax, 1e-4) / kFp8ScaleDivisor;
 
-  if (use_ue8m0) {
+  // MX stores only exponent bytes: quantization must use that same scale.
+  if (use_ue8m0 || use_mx_scale) {
     scale = exp2f(ceilf(log2f(scale)));
   }
 
   const int64_t dst_offset = block_idx * cache_block_stride +
                              block_offset * head_dim + head_dim_idx;
-  for (int i = 0; i < VEC_SIZE; i++) {
-    kv_cache[dst_offset + i] =
-        fp8::scaled_convert<cache_t, scalar_t, kv_dt>(k_val_ptr[i], scale);
+
+  if (use_ue8m0 || use_mx_scale) {
+#pragma unroll
+    for (int i = 0; i < VEC_SIZE; i++) {
+      k_val_f32[i] *= __builtin_mxc_rcpf(scale);
+    }
+  } else {
+    // Reciprocal multiplication can change FP8 midpoint rounding for FP32 scales.
+#pragma unroll
+    for (int i = 0; i < VEC_SIZE; i++) {
+      k_val_f32[i] /= scale;
+    }
   }
+  const uint32_t packed = rc_pack4_fp8_e4m3(
+      k_val_f32[0], k_val_f32[1], k_val_f32[2], k_val_f32[3]);
+  *reinterpret_cast<uint32_t*>(&kv_cache[dst_offset]) = packed;
+
   if (threadIdx.x == 0) {
     const int64_t dst_scale_idx =
         block_idx * cache_block_stride +
         cache_block_size * head_dim +
         (block_offset * head_dim + head_dim_idx) * 4 / quant_block_size;
-    reinterpret_cast<float*>(kv_cache)[dst_scale_idx / 4] = scale;
+
+    if (use_mx_scale) {
+      // One UE8M0 byte per 32 elements, all equal to the shared scale's.
+      reinterpret_cast<uint32_t*>(kv_cache)[dst_scale_idx / 4] =
+          ((__float_as_uint(scale) >> 23) & 0xFF) * 0x01010101u;
+    } else {
+      reinterpret_cast<float*>(kv_cache)[dst_scale_idx / 4] = scale;
+    }
   }
 }
 
@@ -885,8 +1208,7 @@ __global__ void cp_gather_indexer_k_quant_cache_kernel(
   }
   __syncthreads();
 
-  for (int iter = 0; iter < cuda_utils::ceil_div(batch_size, int(blockDim.x));
-       iter++) {
+  for (int iter = 0; iter < div_ceil(batch_size, int(blockDim.x)); iter++) {
     int tid = iter * blockDim.x + threadIdx.x;
     if (tid < batch_size) {
       const int seq_start = cu_seq_lens[tid];
@@ -998,26 +1320,28 @@ __global__ void cp_gather_indexer_k_cache_kernel(
 #define CALL_RESHAPE_AND_CACHE(KV_T, CACHE_T, KV_DTYPE)               \
   vllm::reshape_and_cache_kernel<KV_T, CACHE_T, KV_DTYPE>             \
       <<<grid, block, smem_bytes, stream>>>(                          \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                    \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                  \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),           \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),         \
-          slot_mapping.data_ptr<int64_t>(), key_stride, value_stride, \
-          num_heads, head_size, block_size, x,                        \
-          reinterpret_cast<const float*>(k_scale.data_ptr()),         \
-          reinterpret_cast<const float*>(v_scale.data_ptr()),         \
-          total_work, h_block_count, num_tokens);
+          reinterpret_cast<const KV_T*>(key.const_data_ptr()),        \
+          reinterpret_cast<const KV_T*>(value.const_data_ptr()),      \
+          reinterpret_cast<CACHE_T*>(key_cache.mutable_data_ptr()),   \
+          reinterpret_cast<CACHE_T*>(value_cache.mutable_data_ptr()), \
+          slot_mapping.const_data_ptr<int64_t>(), key_stride,         \
+          value_stride, num_heads, head_size, block_size, x,          \
+          reinterpret_cast<const float*>(k_scale.const_data_ptr()),   \
+          reinterpret_cast<const float*>(v_scale.const_data_ptr()),   \
+          interleaved_v, total_work, h_block_count, num_tokens);
 
 void reshape_and_cache(
-    torch::Tensor& key,    // [num_tokens, num_heads, head_size]
-    torch::Tensor& value,  // [num_tokens, num_heads, head_size]
-    torch::Tensor&
+    torch::stable::Tensor& key,    // [num_tokens, num_heads, head_size]
+    torch::stable::Tensor& value,  // [num_tokens, num_heads, head_size]
+    torch::stable::Tensor&
         key_cache,  // [num_blocks, num_heads, head_size/x, block_size, x]
-    torch::Tensor&
+    torch::stable::Tensor&
         value_cache,  // [num_blocks, num_heads, head_size, block_size]
-    torch::Tensor& slot_mapping,  // [num_tokens]
-    const std::string& kv_cache_dtype, torch::Tensor& k_scale,
-    torch::Tensor& v_scale) {
+    torch::stable::Tensor& slot_mapping,  // [num_tokens]
+    const std::string& kv_cache_dtype, torch::stable::Tensor& k_scale,
+    torch::stable::Tensor& v_scale, bool interleaved_v) {
+  DEBUG_TRACE_PARAMS(key, value, key_cache, value_cache, slot_mapping, kv_cache_dtype, k_scale, v_scale);
+  DEBUG_DUMP_PARAMS(key, value, key_cache, value_cache, slot_mapping, kv_cache_dtype, k_scale, v_scale);
   int num_tokens = slot_mapping.size(0);
   int num_heads = key.size(1);
   int head_size = key.size(2);
@@ -1032,7 +1356,7 @@ void reshape_and_cache(
 
   int sm_count;
   cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
-                         at::cuda::getCurrentCUDAStream().device_index());
+                         key.get_device_index());
 
   const int block_size_threads = 512;
   dim3 block(block_size_threads);
@@ -1048,22 +1372,24 @@ void reshape_and_cache(
                     + 64;                                       /* slack */
   (void)sm_count;
   (void)total_work;
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(key));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      key.get_device_index());
+  const cudaStream_t stream =
+      get_current_cuda_stream(key.get_device_index());
 
   // int8 is not part of the shared DISPATCH_BY_KV_CACHE_DTYPE macro (which only
   // routes auto/fp8_e4m3/fp8_e5m2 and is reused by other kernels). Intercept it
   // here and instantiate the bf16->int8_t path directly, so we neither touch
   // the shared macro nor force an int8 instantiation of unrelated kernels.
   if (kv_cache_dtype == "int8") {
-    TORCH_CHECK(key.dtype() == at::ScalarType::BFloat16,
-                "int8 kv cache requires bf16 key/value, got ", key.dtype());
+    STD_TORCH_CHECK(key.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+                "int8 kv cache requires bf16 key/value, got ", key.scalar_type());
     CALL_RESHAPE_AND_CACHE(__nv_bfloat16, int8_t,
                            vllm::Fp8KVCacheDataType::kInt8);
     return;
   }
 
-  DISPATCH_BY_KV_CACHE_DTYPE(key.dtype(), kv_cache_dtype,
+  DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
                              CALL_RESHAPE_AND_CACHE);
 }
 
@@ -1073,24 +1399,41 @@ void reshape_and_cache(
 #define CALL_RESHAPE_AND_CACHE_FLASH(KV_T, CACHE_T, KV_DTYPE)             \
   vllm::reshape_and_cache_flash_kernel<KV_T, CACHE_T, KV_DTYPE>           \
       <<<grid, block, 0, stream>>>(                                       \
-          reinterpret_cast<KV_T*>(key.data_ptr()),                        \
-          reinterpret_cast<KV_T*>(value.data_ptr()),                      \
-          reinterpret_cast<CACHE_T*>(key_cache.data_ptr()),               \
-          reinterpret_cast<CACHE_T*>(value_cache.data_ptr()),             \
-          slot_mapping.data_ptr<int64_t>(), block_stride, page_stride,    \
-          head_stride, key_stride, value_stride, num_heads, head_size,    \
-          block_size, reinterpret_cast<const float*>(k_scale.data_ptr()), \
-          reinterpret_cast<const float*>(v_scale.data_ptr()));
+          reinterpret_cast<const KV_T*>(key.const_data_ptr()),           \
+          reinterpret_cast<const KV_T*>(value.const_data_ptr()),         \
+          reinterpret_cast<CACHE_T*>(key_cache.mutable_data_ptr()),      \
+          reinterpret_cast<CACHE_T*>(value_cache.mutable_data_ptr()),    \
+          slot_mapping.const_data_ptr<int64_t>(), block_stride,          \
+          page_stride, head_stride, key_stride, value_stride, num_heads, \
+          head_size, block_size,                                         \
+          reinterpret_cast<const float*>(k_scale.const_data_ptr()),      \
+          reinterpret_cast<const float*>(v_scale.const_data_ptr()));
+
+#define CALL_RESHAPE_AND_CACHE_FLASH_ASYM(KV_T, CACHE_T, KV_DTYPE)           \
+  vllm::reshape_and_cache_flash_kernel_asym<KV_T, CACHE_T, KV_DTYPE>         \
+      <<<grid, block, 0, stream>>>(                                          \
+          reinterpret_cast<const KV_T*>(key.const_data_ptr()),               \
+          reinterpret_cast<const KV_T*>(value.const_data_ptr()),             \
+          reinterpret_cast<CACHE_T*>(key_cache.mutable_data_ptr()),          \
+          reinterpret_cast<CACHE_T*>(value_cache.mutable_data_ptr()),        \
+          slot_mapping.const_data_ptr<int64_t>(), block_stride,              \
+          page_stride, head_stride, key_stride, value_stride, num_heads,     \
+          head_size, v_head_size, block_size,                                \
+          reinterpret_cast<const float*>(k_scale.const_data_ptr()),          \
+          reinterpret_cast<const float*>(v_scale.const_data_ptr()),          \
+          kv_scale_stride);
 
 void reshape_and_cache_flash(
-    torch::Tensor& key,        // [num_tokens, num_heads, head_size]
-    torch::Tensor& value,      // [num_tokens, num_heads, head_size]
-    torch::Tensor& key_cache,  // [num_blocks, block_size, num_heads, head_size]
-    torch::Tensor&
+    torch::stable::Tensor& key,        // [num_tokens, num_heads, head_size]
+    torch::stable::Tensor& value,      // [num_tokens, num_heads, head_size]
+    torch::stable::Tensor& key_cache,  // [num_blocks, block_size, num_heads, head_size]
+    torch::stable::Tensor&
         value_cache,  // [num_blocks, block_size, num_heads, head_size]
-    torch::Tensor& slot_mapping,  // [num_tokens] or [num_actual_tokens]
-    const std::string& kv_cache_dtype, torch::Tensor& k_scale,
-    torch::Tensor& v_scale) {
+    torch::stable::Tensor& slot_mapping,  // [num_tokens] or [num_actual_tokens]
+    const std::string& kv_cache_dtype, torch::stable::Tensor& k_scale,
+    torch::stable::Tensor& v_scale) {
+  DEBUG_TRACE_PARAMS(key, value, key_cache, value_cache, slot_mapping, kv_cache_dtype, k_scale, v_scale);
+  DEBUG_DUMP_PARAMS(key, value, key_cache, value_cache, slot_mapping, kv_cache_dtype, k_scale, v_scale);
   // NOTE(woosuk): In vLLM V1, key.size(0) can be different from
   // slot_mapping.size(0) because of padding for CUDA graphs.
   // In vLLM V0, key.size(0) is always equal to slot_mapping.size(0) because
@@ -1104,23 +1447,26 @@ void reshape_and_cache_flash(
   int num_tokens = slot_mapping.size(0);
   int num_heads = key.size(1);
   int head_size = key.size(2);
-  
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(key));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  int v_head_size = value.size(2);
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      key.get_device_index());
+  const cudaStream_t stream =
+      get_current_cuda_stream(key.get_device_index());
 
   if (kv_cache_dtype == "nvfp4" || kv_cache_dtype == "nvfp4_4over6") {
 #if defined(ENABLE_NVFP4_SM100) || defined(ENABLE_NVFP4_SM120)
     // NVFP4 dispatch is compiled separately for SM100+.
     extern void reshape_and_cache_nvfp4_dispatch(
-        torch::Tensor & key, torch::Tensor & value, torch::Tensor & key_cache,
-        torch::Tensor & value_cache, torch::Tensor & slot_mapping,
-        torch::Tensor & k_scale, torch::Tensor & v_scale, const std::string& kv_cache_dtype);
+        torch::stable::Tensor & key, torch::stable::Tensor & value, torch::stable::Tensor & key_cache,
+        torch::stable::Tensor & value_cache, torch::stable::Tensor & slot_mapping,
+        torch::stable::Tensor & k_scale, torch::stable::Tensor & v_scale, const std::string& kv_cache_dtype);
     reshape_and_cache_nvfp4_dispatch(key, value, key_cache, value_cache,
                                      slot_mapping, k_scale, v_scale,
                                      kv_cache_dtype);
     return;
 #else
-    TORCH_CHECK(false,
+    STD_TORCH_CHECK(false,
                 "NVFP4 KV cache requires SM100+ (Blackwell). "
                 "Please rebuild vllm with a Blackwell-compatible CUDA target.");
 #endif
@@ -1134,47 +1480,141 @@ void reshape_and_cache_flash(
   int64_t block_stride = key_cache.stride(0);
   int64_t page_stride = key_cache.stride(1);
   int64_t head_stride = key_cache.stride(2);
-  TORCH_CHECK(key_cache.stride(0) == value_cache.stride(0));
+  STD_TORCH_CHECK(key_cache.stride(0) == value_cache.stride(0));
+
+  // Asymmetric K/V head widths (vLLM 0.34): [num_tokens, num_heads,
+  // head_size] with v_head_size != head_size. Only the strided walk applies
+  // here; everything else keeps using the kernel below.
+  if (v_head_size != head_size) {
+    STD_TORCH_CHECK(value_cache.stride(1) == page_stride,
+                "key_cache and value_cache must share the page stride");
+    STD_TORCH_CHECK(key_cache.size(0) == value_cache.size(0) &&
+                    key_cache.size(1) == value_cache.size(1),
+                "key_cache and value_cache must share block geometry");
+    STD_TORCH_CHECK(key.size(1) == value.size(1),
+                "key and value must have the same number of heads");
+    STD_TORCH_CHECK(value_cache.stride(2) == head_stride,
+                "key_cache and value_cache must share a head stride");
+    STD_TORCH_CHECK(k_scale.numel() == 1 || k_scale.numel() == num_heads,
+                "k_scale must be scalar or have num_heads elements");
+    STD_TORCH_CHECK(v_scale.numel() == 1 || v_scale.numel() == num_heads,
+                "v_scale must be scalar or have num_heads elements");
+    int kv_scale_stride = (k_scale.numel() > 1) ? 1 : 0;
+    dim3 grid(num_tokens);
+    // One warp per head, and at least one warp so the head loop always
+    // advances.
+    dim3 block(32 * std::min(num_heads, 16));
+    DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
+                               CALL_RESHAPE_AND_CACHE_FLASH_ASYM);
+    return;
+  }
+
+  // Restrict the packed path to aligned BF16 -> E4M3 prefill. The cache may
+  // be a strided view (for example Step5's cross-layer packed slab); the
+  // specialized kernel uses its block/page strides below. Small decode
+  // batches and all other layouts/dtypes keep their existing path.
+  if (num_tokens >= 512 && num_heads == 1 && head_size == 192 &&
+      block_size == 16 && key.scalar_type() == torch::headeronly::ScalarType::BFloat16 &&
+      value.scalar_type() == torch::headeronly::ScalarType::BFloat16 &&
+      (kv_cache_dtype == "fp8" || kv_cache_dtype == "fp8_e4m3") &&
+      key.is_contiguous() && value.is_contiguous() &&
+      key_cache.element_size() == 1 && value_cache.element_size() == 1 &&
+      key_cache.size(2) == 1 && key_cache.size(3) == 192 &&
+      value_cache.dim() == key_cache.dim() &&
+      [&]() {
+        for (int64_t dim = 0; dim < key_cache.dim(); ++dim) {
+          if (value_cache.size(dim) != key_cache.size(dim)) return false;
+        }
+
+        if (key_cache.dim() != 4 || value_cache.dim() != 4 ||
+            key_cache.stride(3) != 1 || value_cache.stride(3) != 1 ||
+            key_cache.stride(1) < head_size ||
+            value_cache.stride(1) < head_size ||
+            key_cache.stride(0) < block_size * key_cache.stride(1) ||
+            value_cache.stride(0) < block_size * value_cache.stride(1)) {
+          return false;
+        }
+
+        return true;
+      }() &&
+      (reinterpret_cast<uintptr_t>(key.data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(value.data_ptr()) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(key_cache.data_ptr()) % 8 == 0) &&
+      (reinterpret_cast<uintptr_t>(value_cache.data_ptr()) % 8 == 0)) {
+    vllm::reshape_and_cache_flash_bf16_fp8_192_kernel
+        <<<(num_tokens + 7) / 8, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(key.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(value.data_ptr()),
+            reinterpret_cast<uint8_t*>(key_cache.data_ptr()),
+            reinterpret_cast<uint8_t*>(value_cache.data_ptr()),
+            slot_mapping.mutable_data_ptr<int64_t>(), num_tokens,
+            key_cache.stride(0), key_cache.stride(1),
+            value_cache.stride(0), value_cache.stride(1),
+            reinterpret_cast<const float*>(k_scale.data_ptr()),
+            reinterpret_cast<const float*>(v_scale.data_ptr()));
+    return;
+  }
 
   dim3 grid(num_tokens);
   dim3 block(std::min(num_heads * head_size, 512));
 
-  DISPATCH_BY_KV_CACHE_DTYPE(key.dtype(), kv_cache_dtype,
+  DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
                              CALL_RESHAPE_AND_CACHE_FLASH);
 }
 
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
 // KV_DTYPE is the real data type of kv-cache.
-#define CALL_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE)              \
-  vllm::concat_and_cache_mla_kernel<KV_T, CACHE_T, KV_DTYPE>            \
+#define LAUNCH_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE, SKIP_SCALE)              \
+  vllm::concat_and_cache_mla_kernel<KV_T, CACHE_T, KV_DTYPE, SKIP_SCALE>            \
       <<<grid, block, 0, stream>>>(                                     \
-          reinterpret_cast<KV_T*>(kv_c.data_ptr()),                     \
-          reinterpret_cast<KV_T*>(k_pe.data_ptr()),                     \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),              \
-          slot_mapping.data_ptr<int64_t>(), block_stride, entry_stride, \
-          kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim, block_size,   \
-          reinterpret_cast<const float*>(scale.data_ptr()));
+          reinterpret_cast<const KV_T*>(kv_c.const_data_ptr()),         \
+          reinterpret_cast<const KV_T*>(k_pe.const_data_ptr()),         \
+          reinterpret_cast<CACHE_T*>(kv_cache.mutable_data_ptr()),      \
+          slot_mapping.const_data_ptr<int64_t>(), block_stride,         \
+          entry_stride, kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim, \
+          block_size,                                                   \
+          reinterpret_cast<const float*>(scale.const_data_ptr()));
+        
+#define CALL_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE)      \
+  if (skip_scale) {                                             \
+    LAUNCH_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE, true)  \
+  } else {                                                      \
+    LAUNCH_CONCAT_AND_CACHE_MLA(KV_T, CACHE_T, KV_DTYPE, false) \
+  }
 
 // KV_T is the data type of key and value tensors.
 // CACHE_T is the stored data type of kv-cache.
 #define CALL_CONCAT_AND_CACHE_DS_MLA(KV_T, CACHE_T, KV_DTYPE)           \
   vllm::concat_and_cache_ds_mla_kernel<KV_T, CACHE_T, KV_DTYPE>         \
       <<<grid, block, 0, stream>>>(                                     \
-          reinterpret_cast<KV_T*>(kv_c.data_ptr()),                     \
-          reinterpret_cast<KV_T*>(k_pe.data_ptr()),                     \
-          reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),              \
-          slot_mapping.data_ptr<int64_t>(), block_stride, entry_stride, \
-          kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim, block_size,   \
-          reinterpret_cast<const float*>(scale.data_ptr()));
+          reinterpret_cast<const KV_T*>(kv_c.const_data_ptr()),         \
+          reinterpret_cast<const KV_T*>(k_pe.const_data_ptr()),         \
+          reinterpret_cast<CACHE_T*>(kv_cache.mutable_data_ptr()),      \
+          slot_mapping.const_data_ptr<int64_t>(), block_stride,         \
+          entry_stride, kv_c_stride, k_pe_stride, kv_lora_rank, pe_dim, \
+          block_size, has_rope_tail,                                    \
+          reinterpret_cast<const float*>(scale.const_data_ptr()));
+
+#define CALL_CONCAT_AND_CACHE_MLA_INT4()                                \
+  vllm::concat_and_cache_mla_int4_kernel<<<grid, block, 0, stream>>>(   \
+      reinterpret_cast<const uint16_t*>(kv_c.const_data_ptr()),         \
+      reinterpret_cast<const uint16_t*>(k_pe.const_data_ptr()),         \
+      reinterpret_cast<uint16_t*>(kv_cache.mutable_data_ptr()),         \
+      slot_mapping.const_data_ptr<int64_t>(), block_stride,             \
+      entry_stride,                                                     \
+      __builtin_ctz(static_cast<unsigned>(block_size)), block_size - 1, \
+      num_tokens);
 
 void concat_and_cache_mla(
-    torch::Tensor& kv_c,          // [num_tokens, kv_lora_rank]
-    torch::Tensor& k_pe,          // [num_tokens, pe_dim]
-    torch::Tensor& kv_cache,      // [num_blocks, block_size, (kv_lora_rank +
+    torch::stable::Tensor& kv_c,          // [num_tokens, kv_lora_rank]
+    torch::stable::Tensor& k_pe,          // [num_tokens, pe_dim]
+    torch::stable::Tensor& kv_cache,      // [num_blocks, block_size, (kv_lora_rank +
                                   // pe_dim)]
-    torch::Tensor& slot_mapping,  // [num_tokens] or [num_actual_tokens]
-    const std::string& kv_cache_dtype, torch::Tensor& scale) {
+    torch::stable::Tensor& slot_mapping,  // [num_tokens] or [num_actual_tokens]
+    const std::string& kv_cache_dtype, torch::stable::Tensor& scale, bool skip_scale) {
+  DEBUG_TRACE_PARAMS(kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale);
+  DEBUG_DUMP_PARAMS(kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale);
   // NOTE(woosuk): In vLLM V1, key.size(0) can be different from
   // slot_mapping.size(0) because of padding for CUDA graphs.
   // In vLLM V0, key.size(0) is always equal to slot_mapping.size(0) because
@@ -1189,18 +1629,42 @@ void concat_and_cache_mla(
   int kv_lora_rank = kv_c.size(1);
   int pe_dim = k_pe.size(1);
   int block_size = kv_cache.size(1);
+  const int64_t row_bytes = kv_cache.size(2) * kv_cache.element_size();
+  const bool has_rope_tail = row_bytes == 656;
 
+  const bool is_nvfp4_ds_mla = kv_cache_dtype == "nvfp4_ds_mla";
   if (kv_cache_dtype == "fp8_ds_mla") {
-    TORCH_CHECK(kv_lora_rank == 512, "kv_lora_rank must be 512 for fp8_ds_mla");
-    TORCH_CHECK(pe_dim == 64, "pe_dim must be 64 for fp8_ds_mla");
-    TORCH_CHECK(kv_cache.size(2) == 656 / kv_cache.itemsize(),
-                "kv_cache.size(2) must be 656 bytes for fp8_ds_mla");
-    TORCH_CHECK(kv_c.itemsize() == 2,
-                "kv_c.itemsize() must be 2 for fp8_ds_mla");
-    TORCH_CHECK(k_pe.itemsize() == 2,
-                "k_pe.itemsize() must be 2 for fp8_ds_mla");
+    STD_TORCH_CHECK(kv_lora_rank == 512, "kv_lora_rank must be 512 for fp8_ds_mla");
+    STD_TORCH_CHECK(pe_dim == 64 || pe_dim == 0,
+                    "pe_dim must be 64 or 0 for fp8_ds_mla");
+    STD_TORCH_CHECK(has_rope_tail || (pe_dim == 0 && row_bytes == 528),
+                "fp8_ds_mla requires 656-byte rows, or 528-byte rows with "
+                "pe_dim == 0");
+    STD_TORCH_CHECK(kv_c.element_size() == 2,
+                "kv_c.element_size() must be 2 for fp8_ds_mla");
+    STD_TORCH_CHECK(k_pe.element_size() == 2,
+                    "k_pe.element_size() must be 2 for fp8_ds_mla");
+  } else if (is_nvfp4_ds_mla) {
+    constexpr int bytes_per_token = 352;
+    STD_TORCH_CHECK(kv_lora_rank == 512, "kv_lora_rank must be 512 for ",
+                    kv_cache_dtype);
+    STD_TORCH_CHECK(pe_dim == 64, "pe_dim must be 64 for ", kv_cache_dtype);
+    STD_TORCH_CHECK(
+        kv_cache.size(2) == bytes_per_token / kv_cache.element_size(),
+        "kv_cache.size(2) must be ", bytes_per_token, " bytes for ",
+        kv_cache_dtype);
+    STD_TORCH_CHECK(
+        kv_c.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+        "kv_c must be bfloat16 for ", kv_cache_dtype);
+    STD_TORCH_CHECK(
+        k_pe.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+        "k_pe must be bfloat16 for ", kv_cache_dtype);
   } else {
-    TORCH_CHECK(kv_cache.size(2) == kv_lora_rank + pe_dim);
+    STD_TORCH_CHECK(kv_cache.size(2) == kv_lora_rank + pe_dim);
+  }
+
+  if (num_tokens == 0) {
+    return;
   }
 
   int kv_c_stride = kv_c.stride(0);
@@ -1208,8 +1672,10 @@ void concat_and_cache_mla(
   int block_stride = kv_cache.stride(0);
   int entry_stride = kv_cache.stride(1);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(kv_c));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      kv_c.get_device_index());
+  const cudaStream_t stream =
+      get_current_cuda_stream(kv_c.get_device_index());
 
   if (kv_cache_dtype == "fp8_ds_mla") {
     dim3 grid(num_tokens);
@@ -1219,35 +1685,119 @@ void concat_and_cache_mla(
     // The RoPE part (last 64 elements) is handled by another 1 warp (32
     // threads). So in total, we use 3 warps (96 threads) per block.
     dim3 block(96);
-    DISPATCH_BY_KV_CACHE_DTYPE(kv_c.dtype(), kv_cache_dtype,
+    DISPATCH_BY_KV_CACHE_DTYPE(kv_c.scalar_type(), kv_cache_dtype,
                                CALL_CONCAT_AND_CACHE_DS_MLA);
+  } else if (is_nvfp4_ds_mla) {
+    // The kernels live in nvfp4_ds_mla_cache_kernels.cu, which is only built
+    // when the target list contains an SM100 arch.
+#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100
+    const cudaDeviceProp* props = get_device_prop();
+    STD_TORCH_CHECK(props->major == 10,
+                    "nvfp4_ds_mla KV cache requires SM100 (Blackwell); "
+                    "got SM",
+                    props->major, props->minor);
+    vllm::launch_concat_and_cache_nvfp4_ds_mla(
+        kv_c.data_ptr(), k_pe.data_ptr(), kv_cache.data_ptr(),
+        slot_mapping.const_data_ptr<int64_t>(), block_stride, entry_stride,
+        kv_c_stride, k_pe_stride, block_size, num_tokens, stream);
+#else
+    STD_TORCH_CHECK(false,
+                    "the nvfp4 ds_mla kv-cache format requires a CUDA build "
+                    "targeting SM100 (Blackwell)");
+#endif
   } else {
+    const int64_t cache_elem_size = kv_cache.element_size();
+    const auto is_aligned16 = [](const void* p) {
+      return (reinterpret_cast<uintptr_t>(p) & 15) == 0;
+    };
+    const bool aligned16b =
+        is_aligned16(kv_c.data_ptr()) && is_aligned16(k_pe.data_ptr()) &&
+        is_aligned16(kv_cache.data_ptr()) &&
+        (kv_cache.stride(0) * cache_elem_size) % 16 == 0 &&
+        (kv_cache.stride(1) * cache_elem_size) % 16 == 0;
+    if (kv_cache_dtype == "auto" && kv_c.element_size() == 2 &&
+        k_pe.element_size() == 2 && kv_cache.element_size() == 2 &&
+        kv_lora_rank == 512 && pe_dim == 64 &&
+        kv_c.is_contiguous() && k_pe.is_contiguous() &&
+        kv_c.stride(0) == 512 && k_pe.stride(0) == 64 &&
+        kv_cache.stride(2) == 1 &&
+        block_size > 0 &&
+        (block_size & (block_size - 1)) == 0 &&  // pow2 -> shift/mask
+        aligned16b) {
+            constexpr int threads_per_block = 512;
+            constexpr int tokens_per_block = threads_per_block / 64;  // 1 warp per token
+            dim3 grid((num_tokens + tokens_per_block - 1) / tokens_per_block);
+            dim3 block(threads_per_block);
+            CALL_CONCAT_AND_CACHE_MLA_INT4();
+            return;
+    }
     dim3 grid(num_tokens);
     dim3 block(std::min(kv_lora_rank, 512));
-    DISPATCH_BY_KV_CACHE_DTYPE(kv_c.dtype(), kv_cache_dtype,
+    DISPATCH_BY_KV_CACHE_DTYPE(kv_c.scalar_type(), kv_cache_dtype,
                                CALL_CONCAT_AND_CACHE_MLA);
   }
 }
 
-void concat_and_cache_mla_grouped(
-    torch::Tensor& kv_c,  // [num_layers, num_tokens, kv_lora_rank]
-    torch::Tensor& k_pe,  // [num_layers, num_tokens, pe_dim]
-    torch::Tensor& kv_cache_ptrs,  // [num_layers] int64, on device
-    torch::Tensor& slot_mapping,   // [num_layers, num_tokens] int64
-    int64_t block_size, int64_t block_stride, int64_t entry_stride) {
-  int num_layers = kv_c.size(0);
-  int num_tokens = kv_c.size(1);
-  int kv_lora_rank = kv_c.size(2);
-  int pe_dim = k_pe.size(2);
+#undef CALL_CONCAT_AND_CACHE_MLA
+#undef LAUNCH_CONCAT_AND_CACHE_MLA
 
-  TORCH_CHECK(
-      kv_c.scalar_type() == at::ScalarType::BFloat16 &&
-          k_pe.scalar_type() == at::ScalarType::BFloat16,
-      "concat_and_cache_mla_grouped only supports a bf16 KV cache; got kv_c=",
+
+void concat_and_cache_mla_grouped(
+    torch::stable::Tensor& kv_c,  // [num_layers, num_tokens, kv_lora_rank]
+    torch::stable::Tensor& k_pe,  // [num_layers, num_tokens, pe_dim]
+    torch::stable::Tensor& kv_cache_ptrs,  // [num_layers] int64, on device
+    torch::stable::Tensor& slot_mapping,   // [num_layers, num_tokens] int64
+    int64_t block_size, int64_t block_stride, int64_t entry_stride,
+    std::optional<torch::stable::Tensor> kv_scales,  // [num_layers] or None
+    const std::string& kv_cache_dtype) {
+  DEBUG_TRACE_PARAMS(kv_c, k_pe, kv_cache_ptrs, slot_mapping, block_size, block_stride, entry_stride, kv_scales, kv_cache_dtype);
+  DEBUG_DUMP_PARAMS(kv_c, k_pe, kv_cache_ptrs, slot_mapping, block_size, block_stride, entry_stride, kv_scales, kv_cache_dtype);
+  const bool use_fp8 = kv_cache_dtype == "fp8" ||
+                       kv_cache_dtype == "fp8_e4m3" ||
+                       kv_cache_dtype == "fp8_e5m2";
+#ifdef USE_ROCM
+  STD_TORCH_CHECK(kv_cache_dtype != "fp8_e5m2",
+                  "concat_and_cache_mla_grouped does not support fp8_e5m2 "
+                  "KV cache on ROCm");
+#endif
+  STD_TORCH_CHECK(
+      use_fp8 || kv_cache_dtype == "auto" || kv_cache_dtype == "bfloat16",
+      "concat_and_cache_mla_grouped only supports BF16 and plain "
+      "FP8 KV cache; got ",
+      kv_cache_dtype);
+
+  STD_TORCH_CHECK(
+      kv_c.scalar_type() == torch::headeronly::ScalarType::BFloat16 &&
+          k_pe.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+      "concat_and_cache_mla_grouped requires BF16 inputs; got kv_c=",
       kv_c.scalar_type(), ", k_pe=", k_pe.scalar_type());
-  TORCH_CHECK(
-      kv_cache_ptrs.scalar_type() == at::ScalarType::Long,
-      "kv_cache_ptrs must be int64");
+  STD_TORCH_CHECK(
+      kv_cache_ptrs.scalar_type() == torch::headeronly::ScalarType::Long &&
+          slot_mapping.scalar_type() == torch::headeronly::ScalarType::Long,
+      "cache pointers and slot mapping must be int64");
+
+  const int num_layers = kv_c.size(0);
+  const int num_tokens = kv_c.size(1);
+  const int kv_lora_rank = kv_c.size(2);
+  const int pe_dim = k_pe.size(2);
+  const float* kv_scales_ptr = nullptr;
+  if (use_fp8) {
+    STD_TORCH_CHECK(kv_scales.has_value(),
+                    "FP8 grouped cache insert requires kv_scales");
+    STD_TORCH_CHECK(
+        kv_scales->scalar_type() == torch::headeronly::ScalarType::Float,
+        "kv_scales must be float32");
+    STD_TORCH_CHECK(kv_scales->numel() == num_layers,
+                    "kv_scales must contain one scale per layer");
+    STD_TORCH_CHECK(kv_scales->is_cuda() && kv_scales->device() ==
+                                                kv_c.device(),
+                    "kv_scales must be on the same CUDA device as kv_c");
+    STD_TORCH_CHECK(kv_scales->is_contiguous(), "kv_scales must be contiguous");
+    kv_scales_ptr = kv_scales->const_data_ptr<float>();
+  } else {
+    STD_TORCH_CHECK(!kv_scales.has_value(),
+                    "BF16 grouped cache insert does not use kv_scales");
+  }
 
   if (num_tokens == 0 || num_layers == 0) {
     return;
@@ -1259,20 +1809,43 @@ void concat_and_cache_mla_grouped(
   const int64_t k_pe_token_stride = k_pe.stride(1);
   const int64_t slot_layer_stride = slot_mapping.stride(0);
 
-  const at::cuda::CUDAGuard device_guard(kv_c.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(kv_c.get_device_index());
+  cudaStream_t stream = ::get_current_cuda_stream();
 
-  dim3 grid(num_tokens, num_layers);
-  dim3 block(std::min(kv_lora_rank, 512));
-  vllm::concat_and_cache_mla_grouped_kernel<uint16_t>
-      <<<grid, block, 0, stream>>>(
-          reinterpret_cast<const uint16_t*>(kv_c.data_ptr()),
-          reinterpret_cast<const uint16_t*>(k_pe.data_ptr()),
-          kv_cache_ptrs.const_data_ptr<int64_t>(),
-          slot_mapping.const_data_ptr<int64_t>(), kv_c_layer_stride,
-          kv_c_token_stride, k_pe_layer_stride, k_pe_token_stride,
-          slot_layer_stride, block_stride, entry_stride, kv_lora_rank, pe_dim,
-          block_size);
+  const dim3 grid(num_tokens, num_layers);
+  const dim3 block(std::min(kv_lora_rank, 512));
+
+  if (!use_fp8) {
+    vllm::concat_and_cache_mla_grouped_kernel<uint16_t, uint16_t,
+                                              vllm::Fp8KVCacheDataType::kAuto>
+        <<<grid, block, 0, stream>>>(
+            reinterpret_cast<const uint16_t*>(kv_c.data_ptr()),
+            reinterpret_cast<const uint16_t*>(k_pe.data_ptr()),
+            kv_cache_ptrs.const_data_ptr<int64_t>(), nullptr,
+            slot_mapping.const_data_ptr<int64_t>(), kv_c_layer_stride,
+            kv_c_token_stride, k_pe_layer_stride, k_pe_token_stride,
+            slot_layer_stride, block_stride, entry_stride, kv_lora_rank, pe_dim,
+            block_size);
+    return;
+  }
+
+#define LAUNCH_GROUPED_FP8(KV_DTYPE)                                           \
+  vllm::concat_and_cache_mla_grouped_kernel<__nv_bfloat16, uint8_t, KV_DTYPE>  \
+      <<<grid, block, 0, stream>>>(                                            \
+          reinterpret_cast<const __nv_bfloat16*>(kv_c.data_ptr()),             \
+          reinterpret_cast<const __nv_bfloat16*>(k_pe.data_ptr()),             \
+          kv_cache_ptrs.const_data_ptr<int64_t>(), kv_scales_ptr,              \
+          slot_mapping.const_data_ptr<int64_t>(), kv_c_layer_stride,           \
+          kv_c_token_stride, k_pe_layer_stride, k_pe_token_stride,             \
+          slot_layer_stride, block_stride, entry_stride, kv_lora_rank, pe_dim, \
+          block_size)
+
+  if (kv_cache_dtype == "fp8_e5m2") {
+    LAUNCH_GROUPED_FP8(vllm::Fp8KVCacheDataType::kFp8E5M2);
+  } else {
+    LAUNCH_GROUPED_FP8(vllm::Fp8KVCacheDataType::kFp8E4M3);
+  }
+#undef LAUNCH_GROUPED_FP8
 }
 
 namespace vllm {
@@ -1298,55 +1871,57 @@ __global__ void convert_fp8_kernel(const Tin* __restrict__ src_cache,
       reinterpret_cast<Tout*>(dst_cache.data_ptr()), scale, block_stride);
 
 // Only for testing.
-void convert_fp8(torch::Tensor& dst_cache, torch::Tensor& src_cache,
+void convert_fp8(torch::stable::Tensor& dst_cache, torch::stable::Tensor& src_cache,
                  const double scale, const std::string& kv_cache_dtype) {
-  torch::Device src_device = src_cache.device();
-  torch::Device dst_device = dst_cache.device();
-  TORCH_CHECK(src_device.is_cuda(), "src must be on a GPU")
-  TORCH_CHECK(dst_device.is_cuda(), "dst must be on a GPU")
-  TORCH_CHECK(src_device.index() == dst_device.index(),
+  DEBUG_TRACE_PARAMS(dst_cache, src_cache, scale, kv_cache_dtype);
+  DEBUG_DUMP_PARAMS(dst_cache, src_cache, scale, kv_cache_dtype);
+  torch::stable::Device src_device = src_cache.device();
+  torch::stable::Device dst_device = dst_cache.device();
+  STD_TORCH_CHECK(src_device.is_cuda(), "src must be on a GPU")
+  STD_TORCH_CHECK(dst_device.is_cuda(), "dst must be on a GPU")
+  STD_TORCH_CHECK(src_device.index() == dst_device.index(),
               "src and dst must be on the same GPU");
-  at::cuda::OptionalCUDAGuard device_guard(src_device);
+  torch::stable::accelerator::DeviceGuard device_guard(src_cache.get_device_index());
 
   int64_t num_blocks = src_cache.size(0);
   int64_t block_stride = src_cache.stride(0);
 
   dim3 grid(num_blocks);
   dim3 block(std::min(block_stride, int64_t(512)));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   if (kv_cache_dtype == "auto") {
-    if (src_cache.dtype() == at::ScalarType::Float) {
+    if (src_cache.scalar_type() == torch::headeronly::ScalarType::Float) {
       CALL_CONVERT_FP8(uint8_t, float, vllm::Fp8KVCacheDataType::kAuto);
-    } else if (src_cache.dtype() == at::ScalarType::Half) {
+    } else if (src_cache.scalar_type() == torch::headeronly::ScalarType::Half) {
       CALL_CONVERT_FP8(uint8_t, uint16_t, vllm::Fp8KVCacheDataType::kAuto);
-    } else if (src_cache.dtype() == at::ScalarType::BFloat16) {
+    } else if (src_cache.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
       CALL_CONVERT_FP8(uint8_t, __nv_bfloat16, vllm::Fp8KVCacheDataType::kAuto);
-    } else if (dst_cache.dtype() == at::ScalarType::Float) {
+    } else if (dst_cache.scalar_type() == torch::headeronly::ScalarType::Float) {
       CALL_CONVERT_FP8(float, uint8_t, vllm::Fp8KVCacheDataType::kAuto);
-    } else if (dst_cache.dtype() == at::ScalarType::Half) {
+    } else if (dst_cache.scalar_type() == torch::headeronly::ScalarType::Half) {
       CALL_CONVERT_FP8(uint16_t, uint8_t, vllm::Fp8KVCacheDataType::kAuto);
-    } else if (dst_cache.dtype() == at::ScalarType::BFloat16) {
+    } else if (dst_cache.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
       CALL_CONVERT_FP8(__nv_bfloat16, uint8_t, vllm::Fp8KVCacheDataType::kAuto);
     }
   } else if (kv_cache_dtype == "fp8" || kv_cache_dtype == "fp8_e4m3") {
-    if (src_cache.dtype() == at::ScalarType::Float) {
+    if (src_cache.scalar_type() == torch::headeronly::ScalarType::Float) {
       CALL_CONVERT_FP8(uint8_t, float, vllm::Fp8KVCacheDataType::kFp8E4M3);
-    } else if (src_cache.dtype() == at::ScalarType::Half) {
+    } else if (src_cache.scalar_type() == torch::headeronly::ScalarType::Half) {
       CALL_CONVERT_FP8(uint8_t, uint16_t, vllm::Fp8KVCacheDataType::kFp8E4M3);
-    } else if (src_cache.dtype() == at::ScalarType::BFloat16) {
+    } else if (src_cache.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
       CALL_CONVERT_FP8(uint8_t, __nv_bfloat16,
                        vllm::Fp8KVCacheDataType::kFp8E4M3);
-    } else if (dst_cache.dtype() == at::ScalarType::Float) {
+    } else if (dst_cache.scalar_type() == torch::headeronly::ScalarType::Float) {
       CALL_CONVERT_FP8(float, uint8_t, vllm::Fp8KVCacheDataType::kFp8E4M3);
-    } else if (dst_cache.dtype() == at::ScalarType::Half) {
+    } else if (dst_cache.scalar_type() == torch::headeronly::ScalarType::Half) {
       CALL_CONVERT_FP8(uint16_t, uint8_t, vllm::Fp8KVCacheDataType::kFp8E4M3);
-    } else if (dst_cache.dtype() == at::ScalarType::BFloat16) {
+    } else if (dst_cache.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
       CALL_CONVERT_FP8(__nv_bfloat16, uint8_t,
                        vllm::Fp8KVCacheDataType::kFp8E4M3);
     }
   } else {
-    TORCH_CHECK(false, "Unsupported data type: ", kv_cache_dtype);
+    STD_TORCH_CHECK(false, "Unsupported data type: ", kv_cache_dtype);
   }
 }
 
@@ -1380,7 +1955,7 @@ __device__ __forceinline__ bool map_gather_page_task(
     const int32_t source_begin = seq_starts == nullptr ? 0 : seq_starts[req_id];
     const int32_t first_block = source_begin / block_size;
     const int32_t num_pages =
-        cuda_utils::ceil_div(source_begin + seq_len, block_size) - first_block;
+        div_ceil(source_begin + seq_len, block_size) - first_block;
     if (relative_page < num_pages) {
       page.req_id = req_id;
       page.logical_block = first_block + relative_page;
@@ -1493,6 +2068,9 @@ __global__ void gather_and_maybe_dequant_cache_page(
 #define CALL_GATHER_CACHE_576(SCALAR_T, CACHE_T, KV_DTYPE) \
   CALL_GATHER_CACHE(SCALAR_T, CACHE_T, KV_DTYPE, 576)
 
+#define CALL_GATHER_CACHE_512(SCALAR_T, CACHE_T, KV_DTYPE) \
+  CALL_GATHER_CACHE(SCALAR_T, CACHE_T, KV_DTYPE, 512)
+
 #define CALL_GATHER_CACHE_320(SCALAR_T, CACHE_T, KV_DTYPE) \
   CALL_GATHER_CACHE(SCALAR_T, CACHE_T, KV_DTYPE, 320)
 
@@ -1502,42 +2080,43 @@ __global__ void gather_and_maybe_dequant_cache_page(
 //  - Optionally, seq_starts (if provided) offsets the starting block index by
 //  (seq_starts[bid] / page_size)
 void gather_and_maybe_dequant_cache(
-    torch::Tensor const& src_cache,     // [NUM_BLOCKS, BLOCK_SIZE, ENTRIES...]
-    torch::Tensor const& dst,           // [TOT_TOKENS, ENTRIES...]
-    torch::Tensor const& block_table,   // [BATCH, BLOCK_INDICES]
-    torch::Tensor const& cu_seq_lens,   // [BATCH+1]
-    torch::Tensor const& token_to_seq,  // [MAX_TOKEN_ACROSS_CHUNKS]
+    torch::stable::Tensor const& src_cache,     // [NUM_BLOCKS, BLOCK_SIZE, ENTRIES...]
+    torch::stable::Tensor const& dst,           // [TOT_TOKENS, ENTRIES...]
+    torch::stable::Tensor const& block_table,   // [BATCH, BLOCK_INDICES]
+    torch::stable::Tensor const& cu_seq_lens,   // [BATCH+1]
+    torch::stable::Tensor const& token_to_seq,  // [MAX_TOKEN_ACROSS_CHUNKS]
     int64_t num_tokens, const std::string& kv_cache_dtype,
-    torch::Tensor const& scale,
-    std::optional<torch::Tensor> seq_starts = std::nullopt) {
-  at::cuda::OptionalCUDAGuard device_guard(src_cache.device());
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    torch::stable::Tensor const& scale,
+    std::optional<torch::stable::Tensor> seq_starts = std::nullopt) {
+  DEBUG_TRACE_PARAMS(src_cache, dst, block_table, cu_seq_lens, token_to_seq, num_tokens, kv_cache_dtype, scale, seq_starts);
+  DEBUG_DUMP_PARAMS(src_cache, dst, block_table, cu_seq_lens, token_to_seq, num_tokens, kv_cache_dtype, scale, seq_starts);
+  torch::stable::accelerator::DeviceGuard device_guard(src_cache.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
   (void)token_to_seq;
 
   int32_t block_size = src_cache.size(1);
   int32_t head_dim = dst.size(-1);
 
-  TORCH_CHECK(block_table.dtype() == torch::kInt32,
+  STD_TORCH_CHECK(block_table.scalar_type() == torch::headeronly::ScalarType::Int,
               "block_table must be int32");
-  TORCH_CHECK(cu_seq_lens.dtype() == torch::kInt32,
+  STD_TORCH_CHECK(cu_seq_lens.scalar_type() == torch::headeronly::ScalarType::Int,
               "cu_seq_lens must be int32");
   if (seq_starts.has_value()) {
-    TORCH_CHECK(seq_starts.value().dtype() == torch::kInt32,
+    STD_TORCH_CHECK(seq_starts.value().scalar_type() == torch::headeronly::ScalarType::Int,
                 "seq_starts must be int32");
   }
-  TORCH_CHECK(
-      head_dim == 320 || head_dim == 576,
-      "gather_and_maybe_dequant_cache only support the head_dim to 320 or 576 "
-      "for better performance")
+  STD_TORCH_CHECK(head_dim == 320 || head_dim == 512 || head_dim == 576,
+                  "gather_and_maybe_dequant_cache only support the head_dim to "
+                  "320 or 512 or 576 for better performance")
 
-  TORCH_CHECK(src_cache.device() == dst.device(),
+  STD_TORCH_CHECK(src_cache.device() == dst.device(),
               "src_cache and dst must be on the same device");
-  TORCH_CHECK(src_cache.device() == block_table.device(),
+  STD_TORCH_CHECK(src_cache.device() == block_table.device(),
               "src_cache and block_table must be on the same device");
-  TORCH_CHECK(src_cache.device() == cu_seq_lens.device(),
+  STD_TORCH_CHECK(src_cache.device() == cu_seq_lens.device(),
               "src_cache and cu_seq_lens must be on the same device");
   if (seq_starts.has_value()) {
-    TORCH_CHECK(src_cache.device() == seq_starts.value().device(),
+    STD_TORCH_CHECK(src_cache.device() == seq_starts.value().device(),
                 "src_cache and seq_starts must be on the same device");
   }
 
@@ -1552,19 +2131,21 @@ void gather_and_maybe_dequant_cache(
   const int64_t dst_entry_stride = dst.stride(0);
   const int32_t page_threads = num_tokens >= (1 << 20) ? 128 : 256;
   const int32_t required_blocks =
-      cuda_utils::ceil_div(static_cast<int32_t>(num_tokens), block_size) +
-      2 * num_reqs;
+      div_ceil(static_cast<int32_t>(num_tokens), block_size) + 2 * num_reqs;
   const dim3 grid(required_blocks);
   const dim3 block(page_threads);
 
   const int32_t* seq_starts_ptr =
-      seq_starts.has_value() ? seq_starts.value().data_ptr<int32_t>() : nullptr;
+      seq_starts.has_value() ? seq_starts.value().mutable_data_ptr<int32_t>() : nullptr;
 
   if (head_dim == 576) {
-    DISPATCH_BY_KV_CACHE_DTYPE(dst.dtype(), kv_cache_dtype,
+    DISPATCH_BY_KV_CACHE_DTYPE(dst.scalar_type(), kv_cache_dtype,
                                CALL_GATHER_CACHE_576);
+  } else if (head_dim == 512) {
+    DISPATCH_BY_KV_CACHE_DTYPE(dst.scalar_type(), kv_cache_dtype,
+                               CALL_GATHER_CACHE_512);
   } else {
-    DISPATCH_BY_KV_CACHE_DTYPE(dst.dtype(), kv_cache_dtype,
+    DISPATCH_BY_KV_CACHE_DTYPE(dst.scalar_type(), kv_cache_dtype,
                                CALL_GATHER_CACHE_320);
   }
 }
@@ -1587,6 +2168,7 @@ __device__ __forceinline__ void gather_and_upconvert_fp8_token(
     const bf16_8_t bf16_data =
         fp8::scaled_vec_conversion<bf16_8_t, uint2>(fp8_data, scale);
 #else
+    // The metax/nvidia quant_utils.cuh exposes the 3-arg form only.
     const bf16_8_t bf16_data =
         fp8::scaled_vec_conversion<bf16_8_t, uint2>(fp8_data, scale);
 #endif
@@ -1605,7 +2187,11 @@ __global__ void cp_gather_and_upconvert_fp8_kv_cache_page(
     const int32_t block_size, const int32_t total_tokens,
     const int64_t block_table_stride, const int64_t cache_block_stride,
     const int64_t cache_entry_stride, const int64_t dst_entry_stride,
-    const int32_t* __restrict__ seq_starts) {
+    const int32_t* __restrict__ seq_starts,
+    const uint8_t* __restrict__ host_cache,
+    const int32_t* __restrict__ host_row_ids,
+    const int32_t* __restrict__ device_row_ids,
+    const int64_t host_entry_stride) {
   constexpr int32_t warps_per_cta = 16;
   __shared__ GatherPageTask page;
   __shared__ int32_t physical_block;
@@ -1631,8 +2217,22 @@ __global__ void cp_gather_and_upconvert_fp8_kv_cache_page(
        page_token < page.page_token_end; page_token += warps_per_cta) {
     const int32_t output_token =
         page.output_token_begin + page_token - page.page_token_begin;
-    const uint8_t* token_ptr = src_cache + physical_block * cache_block_stride +
-                               page_token * cache_entry_stride;
+    const int32_t source_row = physical_block * block_size + page_token;
+    const uint8_t* token_ptr;
+    if (device_row_ids == nullptr) {
+      token_ptr = src_cache + physical_block * cache_block_stride +
+                  page_token * cache_entry_stride;
+    } else {
+      const int32_t device_row = device_row_ids[source_row];
+      if (device_row >= 0) {
+        token_ptr = src_cache + (device_row / block_size) * cache_block_stride +
+                    (device_row % block_size) * cache_entry_stride;
+      } else {
+        token_ptr =
+            host_cache +
+            static_cast<int64_t>(host_row_ids[source_row]) * host_entry_stride;
+      }
+    }
     __nv_bfloat16* dst_ptr = dst + output_token * dst_entry_stride;
     gather_and_upconvert_fp8_token(token_ptr, dst_ptr, lane_id);
   }
@@ -1731,7 +2331,7 @@ __global__ void cp_gather_cache_page(
   vllm::cp_gather_cache<CPY_DTYPE><<<grid, block, 0, stream>>>(         \
       reinterpret_cast<CPY_DTYPE*>(src_cache.data_ptr()),               \
       reinterpret_cast<CPY_DTYPE*>(dst.data_ptr()),                     \
-      block_table.data_ptr<int32_t>(), cu_seq_lens.data_ptr<int32_t>(), \
+      block_table.mutable_data_ptr<int32_t>(), cu_seq_lens.mutable_data_ptr<int32_t>(), \
       block_size, entry_size, block_table_stride, cache_block_stride,   \
       cache_entry_stride, dst_entry_stride, seq_starts_ptr);
 
@@ -1741,45 +2341,52 @@ __global__ void cp_gather_cache_page(
 //  - Optionally, seq_starts (if provided) offsets the starting slot index by
 //  seq_starts[bid]
 void cp_gather_cache(
-    torch::Tensor const& src_cache,    // [NUM_BLOCKS, BLOCK_SIZE, ENTRIES...]
-    torch::Tensor const& dst,          // [TOT_TOKENS, ENTRIES...]
-    torch::Tensor const& block_table,  // [BATCH, BLOCK_INDICES]
-    torch::Tensor const& cu_seq_lens,  // [BATCH+1]
+    torch::stable::Tensor const& src_cache,    // [NUM_BLOCKS, BLOCK_SIZE, ENTRIES...]
+    torch::stable::Tensor const& dst,          // [TOT_TOKENS, ENTRIES...]
+    torch::stable::Tensor const& block_table,  // [BATCH, BLOCK_INDICES]
+    torch::stable::Tensor const& cu_seq_lens,  // [BATCH+1]
     int64_t batch_size,
-    std::optional<torch::Tensor> seq_starts = std::nullopt) {
-  at::cuda::OptionalCUDAGuard device_guard(src_cache.device());
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    std::optional<torch::stable::Tensor> seq_starts = std::nullopt) {
+  DEBUG_TRACE_PARAMS(src_cache, dst, block_table, cu_seq_lens, batch_size, seq_starts);
+  DEBUG_DUMP_PARAMS(src_cache, dst, block_table, cu_seq_lens, batch_size, seq_starts);
+  torch::stable::accelerator::DeviceGuard device_guard(src_cache.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   int32_t block_size = src_cache.size(1);
-  int32_t entry_size = src_cache.flatten(2, -1).size(2);
+  STD_TORCH_CHECK(src_cache.dim() >= 3, "src_cache must have at least 3 dimensions");
+  int64_t entry_numel = 1;
+  for (int64_t dim = 2; dim < src_cache.dim(); ++dim) {
+    entry_numel *= src_cache.size(dim);
+  }
+  int32_t entry_size = entry_numel;
 
-  TORCH_CHECK(block_table.dtype() == torch::kInt32,
+  STD_TORCH_CHECK(block_table.scalar_type() == torch::headeronly::ScalarType::Int,
               "block_table must be int32");
-  TORCH_CHECK(cu_seq_lens.dtype() == torch::kInt32,
+  STD_TORCH_CHECK(cu_seq_lens.scalar_type() == torch::headeronly::ScalarType::Int,
               "cu_seq_lens must be int32");
   if (seq_starts.has_value()) {
-    TORCH_CHECK(seq_starts.value().dtype() == torch::kInt32,
+    STD_TORCH_CHECK(seq_starts.value().scalar_type() == torch::headeronly::ScalarType::Int,
                 "seq_starts must be int32");
   }
 
-  TORCH_CHECK(src_cache.device() == dst.device(),
+  STD_TORCH_CHECK(src_cache.device() == dst.device(),
               "src_cache and dst must be on the same device");
-  TORCH_CHECK(src_cache.device() == block_table.device(),
+  STD_TORCH_CHECK(src_cache.device() == block_table.device(),
               "src_cache and block_table must be on the same device");
-  TORCH_CHECK(src_cache.device() == cu_seq_lens.device(),
+  STD_TORCH_CHECK(src_cache.device() == cu_seq_lens.device(),
               "src_cache and cu_seq_lens must be on the same device");
   if (seq_starts.has_value()) {
-    TORCH_CHECK(src_cache.device() == seq_starts.value().device(),
+    STD_TORCH_CHECK(src_cache.device() == seq_starts.value().device(),
                 "src_cache and seq_starts must be on the same device");
   }
 
-  TORCH_CHECK(src_cache.dtype() == dst.dtype(),
+  STD_TORCH_CHECK(src_cache.scalar_type() == dst.scalar_type(),
               "src_cache and dst must have the same dtype");
 
   const int32_t element_size = src_cache.element_size();
-  TORCH_CHECK(element_size == 1 || element_size == 2 || element_size == 4,
+  STD_TORCH_CHECK(element_size == 1 || element_size == 2 || element_size == 4,
                   "Unsupported data type width: ", element_size * 8);
-  TORCH_CHECK(batch_size == cu_seq_lens.size(0) - 1,
+  STD_TORCH_CHECK(batch_size == cu_seq_lens.size(0) - 1,
                   "batch_size must match cu_seq_lens");
 
   const int32_t total_tokens = dst.size(0);
@@ -1793,7 +2400,7 @@ void cp_gather_cache(
   const int64_t cache_entry_stride = src_cache.stride(1) * element_size;
   const int64_t dst_entry_stride = dst.stride(0) * element_size;
   const int32_t* seq_starts_ptr =
-      seq_starts.has_value() ? seq_starts.value().data_ptr<int32_t>() : nullptr;
+      seq_starts.has_value() ? seq_starts.value().mutable_data_ptr<int32_t>() : nullptr;
 
   constexpr std::uintptr_t vector_alignment = alignof(int4);
   const bool vectorized =
@@ -1811,7 +2418,7 @@ void cp_gather_cache(
 
   const int32_t num_reqs = static_cast<int32_t>(batch_size);
   const int32_t required_blocks =
-      cuda_utils::ceil_div(total_tokens, block_size) + 2 * num_reqs;
+      div_ceil(total_tokens, block_size) + 2 * num_reqs;
   const dim3 grid(required_blocks);
   const dim3 block(256);
 
@@ -1840,50 +2447,98 @@ void cp_gather_cache(
 }
 
 void cp_gather_and_upconvert_fp8_kv_cache(
-    torch::Tensor const& src_cache,    // [NUM_BLOCKS, BLOCK_SIZE, 656]
-    torch::Tensor const& dst,          // [TOT_TOKENS, 576]
-    torch::Tensor const& block_table,  // [BATCH, BLOCK_INDICES]
-    torch::Tensor const& workspace_starts,  // [BATCH]
+    torch::stable::Tensor const& src_cache,    // [NUM_BLOCKS, BLOCK_SIZE, 656]
+    torch::stable::Tensor const& dst,          // [TOT_TOKENS, 576]
+    torch::stable::Tensor const& block_table,  // [BATCH, BLOCK_INDICES]
+    torch::stable::Tensor const& workspace_starts,  // [BATCH]
     int64_t batch_size,
-    std::optional<torch::Tensor> seq_starts = std::nullopt) {
-  at::cuda::OptionalCUDAGuard device_guard(src_cache.device());
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    std::optional<torch::stable::Tensor> seq_starts = std::nullopt,
+    std::optional<torch::stable::Tensor> host_cache = std::nullopt,
+    std::optional<torch::stable::Tensor> host_row_ids = std::nullopt,
+    std::optional<torch::stable::Tensor> device_row_ids = std::nullopt) {
+  DEBUG_TRACE_PARAMS(src_cache, dst, block_table, workspace_starts, batch_size, seq_starts, host_cache, host_row_ids, device_row_ids);
+  DEBUG_DUMP_PARAMS(src_cache, dst, block_table, workspace_starts, batch_size, seq_starts, host_cache, host_row_ids, device_row_ids);
+  torch::stable::accelerator::DeviceGuard device_guard(src_cache.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   int32_t block_size = src_cache.size(1);
   int32_t head_dim = dst.size(1);
 
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       block_table.scalar_type() == torch::headeronly::ScalarType::Int,
       "block_table must be int32");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       workspace_starts.scalar_type() == torch::headeronly::ScalarType::Int,
       "workspace_starts must be int32");
   if (seq_starts.has_value()) {
-    TORCH_CHECK(
+    STD_TORCH_CHECK(
         seq_starts.value().scalar_type() == torch::headeronly::ScalarType::Int,
         "seq_starts must be int32");
   }
 
-  TORCH_CHECK(src_cache.device() == dst.device(),
+  const bool has_host_rows = host_cache.has_value();
+  STD_TORCH_CHECK(
+      has_host_rows == host_row_ids.has_value() &&
+          has_host_rows == device_row_ids.has_value(),
+      "host_cache, host_row_ids, and device_row_ids must be provided together");
+
+  STD_TORCH_CHECK(src_cache.device() == dst.device(),
                   "src_cache and dst must be on the same device");
-  TORCH_CHECK(src_cache.device() == block_table.device(),
+  STD_TORCH_CHECK(src_cache.device() == block_table.device(),
                   "src_cache and block_table must be on the same device");
-  TORCH_CHECK(src_cache.device() == workspace_starts.device(),
+  STD_TORCH_CHECK(src_cache.device() == workspace_starts.device(),
                   "src_cache and workspace_starts must be on the same device");
   if (seq_starts.has_value()) {
-    TORCH_CHECK(src_cache.device() == seq_starts.value().device(),
+    STD_TORCH_CHECK(src_cache.device() == seq_starts.value().device(),
                     "src_cache and seq_starts must be on the same device");
   }
+  const uint8_t* host_cache_ptr = nullptr;
+  const int32_t* host_row_ids_ptr = nullptr;
+  const int32_t* device_row_ids_ptr = nullptr;
+  int64_t host_entry_stride = 0;
+  if (has_host_rows) {
+    auto const& host = host_cache.value();
+    auto const& host_rows = host_row_ids.value();
+    auto const& device_rows = device_row_ids.value();
+    STD_TORCH_CHECK(
+        host.device().is_cpu() &&
+            host.scalar_type() == torch::headeronly::ScalarType::Byte &&
+            host.dim() == 2 && host.is_contiguous() &&
+            host.size(1) == src_cache.size(2),
+        "host_cache must be a contiguous uint8 CPU row matrix matching "
+        "src_cache");
+    cudaPointerAttributes attributes{};
+    const cudaError_t pointer_status =
+        cudaPointerGetAttributes(&attributes, host.const_data_ptr());
+    if (pointer_status != cudaSuccess) {
+      cudaGetLastError();
+    }
+    STD_TORCH_CHECK(
+        pointer_status == cudaSuccess && attributes.type == cudaMemoryTypeHost,
+        "host_cache must be CUDA-accessible pinned memory");
+    STD_TORCH_CHECK(
+        host_rows.is_cuda() && device_rows.is_cuda() &&
+            host_rows.scalar_type() == torch::headeronly::ScalarType::Int &&
+            device_rows.scalar_type() == torch::headeronly::ScalarType::Int &&
+            host_rows.is_contiguous() && device_rows.is_contiguous() &&
+            host_rows.numel() == device_rows.numel() && host_rows.dim() <= 2 &&
+            device_rows.dim() <= 2,
+        "host/device row maps must be matching contiguous CUDA int32 tensors");
+    host_cache_ptr = reinterpret_cast<const uint8_t*>(host.const_data_ptr());
+    host_row_ids_ptr = host_rows.const_data_ptr<int32_t>();
+    device_row_ids_ptr = device_rows.const_data_ptr<int32_t>();
+    host_entry_stride = host.stride(0);
+  }
   auto dtype = src_cache.scalar_type();
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       dtype == torch::headeronly::ScalarType::Byte ||               // uint8
           dtype == torch::headeronly::ScalarType::Float8_e4m3fn ||  // fp8 e4m3
           dtype == torch::headeronly::ScalarType::Float8_e5m2,      // fp8 e5m2
       "src_cache must be uint8, float8_e4m3fn, or float8_e5m2, but got ",
       src_cache.scalar_type());
-  TORCH_CHECK(dst.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+  STD_TORCH_CHECK(dst.scalar_type() == torch::headeronly::ScalarType::BFloat16,
                   "dst must be bfloat16");
-  TORCH_CHECK(head_dim == 576, "head_dim must be 576 for MLA");
+  STD_TORCH_CHECK(head_dim == 576, "head_dim must be 576 for MLA");
 
   int64_t block_table_stride = block_table.stride(0);
   int64_t cache_block_stride = src_cache.stride(0);
@@ -1908,8 +2563,8 @@ void cp_gather_and_upconvert_fp8_kv_cache(
       seq_starts.has_value() ? seq_starts.value().const_data_ptr<int32_t>()
                              : nullptr;
 
-  const int required_blocks = cuda_utils::ceil_div(total_tokens, block_size) +
-                              2 * static_cast<int32_t>(batch_size);
+  const int required_blocks =
+      div_ceil(total_tokens, block_size) + 2 * static_cast<int32_t>(batch_size);
   vllm::cp_gather_and_upconvert_fp8_kv_cache_page<<<
       required_blocks, block_size_threads, 0, stream>>>(
       src_ptr, reinterpret_cast<__nv_bfloat16*>(dst.data_ptr()),
@@ -1917,7 +2572,8 @@ void cp_gather_and_upconvert_fp8_kv_cache(
       workspace_starts.const_data_ptr<int32_t>(),
       static_cast<int32_t>(batch_size), block_size, total_tokens,
       block_table_stride, cache_block_stride, cache_entry_stride,
-      dst_entry_stride, seq_starts_ptr);
+      dst_entry_stride, seq_starts_ptr, host_cache_ptr, host_row_ids_ptr,
+      device_row_ids_ptr, host_entry_stride);
 }
 
 
@@ -1928,33 +2584,102 @@ void cp_gather_and_upconvert_fp8_kv_cache(
   vllm::indexer_k_cache_kernel<KV_T, CACHE_T><<<grid, block, 0, stream>>>( \
       reinterpret_cast<KV_T*>(k.data_ptr()),                               \
       reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),                     \
-      slot_mapping.data_ptr<int64_t>(), head_dim, cache_block_size,        \
+      slot_mapping.mutable_data_ptr<int64_t>(), head_dim, cache_block_size,        \
       cache_stride, num_blocks);
 
 void indexer_k_cache(
-    torch::Tensor& k,            // [num_tokens, head_dim]
-    torch::Tensor& kv_cache,     // [num_blocks, block_size, cache_stride]
-    torch::Tensor& slot_mapping  // [num_tokens]
+    torch::stable::Tensor& k,            // [num_tokens, head_dim]
+    torch::stable::Tensor& kv_cache,     // [num_blocks, block_size, cache_stride]
+    torch::stable::Tensor& slot_mapping  // [num_tokens]
 ) {
+  DEBUG_TRACE_PARAMS(k, kv_cache, slot_mapping);
+  DEBUG_DUMP_PARAMS(k, kv_cache, slot_mapping);
   int num_tokens = k.size(0);
   int head_dim = k.size(1);
   int cache_block_size = kv_cache.size(1);
   int cache_stride = kv_cache.size(2);
   int num_blocks = kv_cache.size(0);
-  TORCH_CHECK(k.dtype() == kv_cache.dtype(),
+  STD_TORCH_CHECK(k.scalar_type() == kv_cache.scalar_type(),
               "indexer_k_cache op no quant k and kv_cache must have the same dtype");
 
-  TORCH_CHECK(k.device() == kv_cache.device(),
+  STD_TORCH_CHECK(k.device() == kv_cache.device(),
               "k and kv_cache must be on the same device");
-  TORCH_CHECK(k.device() == slot_mapping.device(),
+  STD_TORCH_CHECK(k.device() == slot_mapping.device(),
               "k and slot_mapping must be on the same device");
 
   constexpr int vec_size = 4;
   dim3 grid(num_tokens, (head_dim + vec_size - 1) / vec_size);
   dim3 block(32, vec_size);
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
-  DISPATCH_BY_KV_CACHE_DTYPE(k.dtype(), "auto", CALL_INDEXER_K_CACHE);
+  DISPATCH_BY_KV_CACHE_DTYPE(k.scalar_type(), "auto", CALL_INDEXER_K_CACHE);
+}
+
+void cp_gather_and_upconvert_nvfp4_kv_cache(
+    torch::stable::Tensor const& src_cache,         // [NUM_BLOCKS, BLOCK_SIZE,
+                                                    // 352]
+    torch::stable::Tensor const& dst,               // [TOT_TOKENS, 576]
+    torch::stable::Tensor const& block_table,       // [BATCH, BLOCK_INDICES]
+    torch::stable::Tensor const& workspace_starts,  // [BATCH]
+    int64_t batch_size) {
+  DEBUG_TRACE_PARAMS(src_cache, dst, block_table, workspace_starts, batch_size);
+  DEBUG_DUMP_PARAMS(src_cache, dst, block_table, workspace_starts, batch_size);
+  // The kernel lives in nvfp4_ds_mla_cache_kernels.cu, which is only built when
+  // the target list contains an SM100 arch.
+#if !defined(USE_ROCM) && defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100
+  const torch::stable::accelerator::DeviceGuard device_guard(src_cache.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
+
+  const cudaDeviceProp* props = get_device_prop();
+  STD_TORCH_CHECK(props->major == 10,
+                  "nvfp4_ds_mla KV cache requires SM100 (Blackwell); "
+                  "got SM",
+                  props->major, props->minor);
+
+  int32_t block_size = src_cache.size(1);
+  int32_t head_dim = dst.size(1);
+
+  STD_TORCH_CHECK(
+      block_table.scalar_type() == torch::headeronly::ScalarType::Int,
+      "block_table must be int32");
+  STD_TORCH_CHECK(
+      workspace_starts.scalar_type() == torch::headeronly::ScalarType::Int,
+      "workspace_starts must be int32");
+  STD_TORCH_CHECK(src_cache.device() == dst.device(),
+                  "src_cache and dst must be on the same device");
+  STD_TORCH_CHECK(src_cache.device() == block_table.device(),
+                  "src_cache and block_table must be on the same device");
+  STD_TORCH_CHECK(src_cache.device() == workspace_starts.device(),
+                  "src_cache and workspace_starts must be on the same device");
+  STD_TORCH_CHECK(
+      src_cache.scalar_type() == torch::headeronly::ScalarType::Byte,
+      "src_cache must be uint8 for the nvfp4 ds_mla format, but got ",
+      src_cache.scalar_type());
+  STD_TORCH_CHECK(dst.scalar_type() == torch::headeronly::ScalarType::BFloat16,
+                  "dst must be bfloat16");
+  STD_TORCH_CHECK(head_dim == 576, "head_dim must be 576 for MLA");
+  STD_TORCH_CHECK(src_cache.size(2) == 352,
+                  "src_cache.size(2) must be 352 for the nvfp4 ds_mla format");
+
+  int64_t block_table_stride = block_table.stride(0);
+  int64_t cache_block_stride = src_cache.stride(0);
+  int64_t cache_entry_stride = src_cache.stride(1);
+  int64_t dst_entry_stride = dst.stride(0);
+
+  const int total_tokens = dst.size(0);
+
+  vllm::launch_cp_gather_and_upconvert_nvfp4_kv_cache(
+      src_cache.const_data_ptr<uint8_t>(), dst.data_ptr(),
+      block_table.const_data_ptr<int32_t>(),
+      workspace_starts.const_data_ptr<int32_t>(),
+      static_cast<int32_t>(batch_size), block_size, total_tokens,
+      block_table_stride, cache_block_stride, cache_entry_stride,
+      dst_entry_stride, stream);
+#else
+  STD_TORCH_CHECK(false,
+                  "the nvfp4 ds_mla kv-cache format requires a CUDA build "
+                  "targeting SM100 (Blackwell)");
+#endif
 }
 
 // Macro to dispatch the kernel based on the data type.
@@ -1963,38 +2688,61 @@ void indexer_k_cache(
       <<<grid, block, 0, stream>>>(                                     \
           reinterpret_cast<KV_T*>(k.data_ptr()),                        \
           reinterpret_cast<CACHE_T*>(kv_cache.data_ptr()),              \
-          slot_mapping.data_ptr<int64_t>(), head_dim, quant_block_size, \
-          cache_block_size, cache_block_stride, use_ue8m0);
+          slot_mapping.mutable_data_ptr<int64_t>(), head_dim, quant_block_size, \
+          cache_block_size, cache_block_stride, use_ue8m0, use_mx_scale);
 
 void indexer_k_quant_and_cache(
-    torch::Tensor& k,             // [num_tokens, head_dim]
-    torch::Tensor& kv_cache,      // [num_blocks, block_size, cache_stride]
-    torch::Tensor& slot_mapping,  // [num_tokens]
+    torch::stable::Tensor& k,             // [num_tokens, head_dim]
+    torch::stable::Tensor& kv_cache,      // [num_blocks, block_size, cache_stride]
+    torch::stable::Tensor& slot_mapping,  // [num_tokens]
     int64_t quant_block_size,     // quantization block size
     const std::string& scale_fmt) {
+  DEBUG_TRACE_PARAMS(k, kv_cache, slot_mapping, quant_block_size, scale_fmt);
+  DEBUG_DUMP_PARAMS(k, kv_cache, slot_mapping, quant_block_size, scale_fmt);
   int num_tokens = k.size(0);
   int head_dim = k.size(1);
   int cache_block_size = kv_cache.size(1);
   //int cache_stride = kv_cache.size(2);
   int64_t cache_block_stride = kv_cache.stride(0);
+  bool use_mx_scale = scale_fmt == "mxfp8";
   bool use_ue8m0 = scale_fmt == "ue8m0";
+  STD_TORCH_CHECK(!use_mx_scale || (head_dim == 128 && quant_block_size == 128),
+                  "mxfp8 scales require head_dim == quant_block_size == 128");
 
-  TORCH_CHECK(k.device() == kv_cache.device(),
+  STD_TORCH_CHECK(k.device() == kv_cache.device(),
               "k and kv_cache must be on the same device");
-  TORCH_CHECK(k.device() == slot_mapping.device(),
+  STD_TORCH_CHECK(k.device() == slot_mapping.device(),
               "k and slot_mapping must be on the same device");
-  TORCH_CHECK(head_dim % quant_block_size == 0,
-              "head_dim must be divisible by quant_block_size");
+  STD_TORCH_CHECK(quant_block_size == 128,
+              "indexer quant_block_size must be 128 (32 lanes x 4 values)");
+  STD_TORCH_CHECK(head_dim > 0 && head_dim % quant_block_size == 0,
+              "head_dim must be a positive multiple of quant_block_size");
+  STD_TORCH_CHECK(k.is_cuda() && k.is_contiguous(),
+              "k must be a contiguous CUDA tensor");
+  STD_TORCH_CHECK(kv_cache.scalar_type() == torch::headeronly::ScalarType::Byte && kv_cache.dim() == 3 &&
+                  kv_cache.size(2) >= head_dim + head_dim * 4 / quant_block_size &&
+                  kv_cache.stride(2) == 1 &&
+                  kv_cache.stride(1) == kv_cache.size(2) &&
+                  cache_block_stride >= cache_block_size * kv_cache.size(2) &&
+                  cache_block_stride % 4 == 0,
+              "kv_cache must be a byte cache with packed data/scales and aligned pages");
+  STD_TORCH_CHECK(slot_mapping.scalar_type() == torch::headeronly::ScalarType::Long &&
+                  slot_mapping.is_contiguous() && slot_mapping.numel() == num_tokens,
+              "slot_mapping must contain one contiguous int64 entry per token");
+  STD_TORCH_CHECK(cache_block_size > 0, "cache block size must be positive");
+  if (num_tokens == 0) {
+    return;
+  }
 
   constexpr int vec_size = 4;
   dim3 grid(num_tokens, (head_dim + quant_block_size * vec_size - 1) /
                             (quant_block_size * vec_size));
   dim3 block(32, vec_size);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(k));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(k.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   static const std::string kv_cache_dtype = "fp8_e4m3";
-  DISPATCH_BY_KV_CACHE_DTYPE(k.dtype(), kv_cache_dtype,
+  DISPATCH_BY_KV_CACHE_DTYPE(k.scalar_type(), kv_cache_dtype,
                              CALL_INDEXER_K_QUANT_AND_CACHE);
 }
 
@@ -2007,17 +2755,19 @@ void indexer_k_quant_and_cache(
          dim3(8, BLOCK_Y_SIZE), 0, stream>>>(                               \
           reinterpret_cast<char*>(kv_cache.data_ptr()),                     \
           reinterpret_cast<char*>(dst_k.data_ptr()),                        \
-          block_table.data_ptr<int32_t>(), cu_seq_lens.data_ptr<int32_t>(), \
+          block_table.mutable_data_ptr<int32_t>(), cu_seq_lens.mutable_data_ptr<int32_t>(), \
           batch_size, dst_k_token_stride_bytes, head_dim_bytes,             \
           kv_block_stride_bytes, kv_token_stride_bytes, kv_cache.size(1),   \
           block_table.size(1), num_tokens);
 
 void cp_gather_indexer_k_cache(
-    const torch::Tensor& kv_cache,     // [num_blocks, block_size, cache_stride]
-    torch::Tensor& dst_k,              // [num_tokens, head_dim]
-    const torch::Tensor& block_table,  // [batch_size, num_blocks]
-    const torch::Tensor& cu_seq_lens   // [batch_size + 1]
+    const torch::stable::Tensor& kv_cache,     // [num_blocks, block_size, cache_stride]
+    torch::stable::Tensor& dst_k,              // [num_tokens, head_dim]
+    const torch::stable::Tensor& block_table,  // [batch_size, num_blocks]
+    const torch::stable::Tensor& cu_seq_lens   // [batch_size + 1]
 ) {
+  DEBUG_TRACE_PARAMS(kv_cache, dst_k, block_table, cu_seq_lens);
+  DEBUG_DUMP_PARAMS(kv_cache, dst_k, block_table, cu_seq_lens);
   int batch_size = block_table.size(0);
   int num_tokens = dst_k.size(0);
   int head_dim = dst_k.size(1);
@@ -2032,20 +2782,20 @@ void cp_gather_indexer_k_cache(
   const int64_t kv_token_stride_bytes = kv_cache.stride(1) * kv_elem_size;
   // int quant_block_size = head_dim * 4 / dst_scale.size(1);
 
-  TORCH_CHECK(kv_cache.device() == dst_k.device(),
+  STD_TORCH_CHECK(kv_cache.device() == dst_k.device(),
               "kv_cache and dst_k must be on the same device");
-  // TORCH_CHECK(kv_cache.device() == dst_scale.device(),
+  // STD_TORCH_CHECK(kv_cache.device() == dst_scale.device(),
   //             "kv_cache and dst_scale must be on the same device");
-  TORCH_CHECK(kv_cache.device() == block_table.device(),
+  STD_TORCH_CHECK(kv_cache.device() == block_table.device(),
               "kv_cache and block_table must be on the same device");
-  TORCH_CHECK(kv_cache.device() == cu_seq_lens.device(),
+  STD_TORCH_CHECK(kv_cache.device() == cu_seq_lens.device(),
               "kv_cache and cu_seq_lens must be on the same device");
-  // TORCH_CHECK(head_dim % quant_block_size == 0,
+  // STD_TORCH_CHECK(head_dim % quant_block_size == 0,
   //             "head_dim must be divisible by quant_block_size");
 
   constexpr int vec_size = 16;
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(kv_cache));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(kv_cache.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   if (num_tokens < 32) {
     CALL_CP_GATHER_INDEXER_K_CACHE(1);
@@ -2072,18 +2822,20 @@ void cp_gather_indexer_k_cache(
           reinterpret_cast<char*>(kv_cache.data_ptr()),                     \
           reinterpret_cast<char*>(dst_k.data_ptr()),                        \
           reinterpret_cast<char*>(dst_scale.data_ptr()),                    \
-          block_table.data_ptr<int32_t>(), cu_seq_lens.data_ptr<int32_t>(), \
+          block_table.mutable_data_ptr<int32_t>(), cu_seq_lens.mutable_data_ptr<int32_t>(), \
           batch_size, dst_k_token_stride_bytes, head_dim_bytes,             \
           kv_block_stride_bytes, kv_token_stride_bytes, kv_cache.size(1),   \
           block_table.size(1), num_tokens, quant_block_size);
 
 void cp_gather_indexer_k_quant_cache(
-    const torch::Tensor& kv_cache,  // [num_blocks, block_size, cache_stride]
-    torch::Tensor& dst_k,           // [num_tokens, head_dim]
-    torch::Tensor& dst_scale,  // [num_tokens, head_dim / quant_block_size * 4]
-    const torch::Tensor& block_table,  // [batch_size, num_blocks]
-    const torch::Tensor& cu_seq_lens   // [batch_size + 1]
+    const torch::stable::Tensor& kv_cache,  // [num_blocks, block_size, cache_stride]
+    torch::stable::Tensor& dst_k,           // [num_tokens, head_dim]
+    torch::stable::Tensor& dst_scale,  // [num_tokens, head_dim / quant_block_size * 4]
+    const torch::stable::Tensor& block_table,  // [batch_size, num_blocks]
+    const torch::stable::Tensor& cu_seq_lens   // [batch_size + 1]
 ) {
+  DEBUG_TRACE_PARAMS(kv_cache, dst_k, dst_scale, block_table, cu_seq_lens);
+  DEBUG_DUMP_PARAMS(kv_cache, dst_k, dst_scale, block_table, cu_seq_lens);
   int batch_size = block_table.size(0);
   int num_tokens = dst_k.size(0);
   int head_dim = dst_k.size(1);
@@ -2098,20 +2850,20 @@ void cp_gather_indexer_k_quant_cache(
   const int64_t kv_block_stride_bytes = kv_cache.stride(0) * kv_elem_size;
   const int64_t kv_token_stride_bytes = kv_cache.stride(1) * kv_elem_size;
 
-  TORCH_CHECK(kv_cache.device() == dst_k.device(),
+  STD_TORCH_CHECK(kv_cache.device() == dst_k.device(),
               "kv_cache and dst_k must be on the same device");
-  TORCH_CHECK(kv_cache.device() == dst_scale.device(),
+  STD_TORCH_CHECK(kv_cache.device() == dst_scale.device(),
               "kv_cache and dst_scale must be on the same device");
-  TORCH_CHECK(kv_cache.device() == block_table.device(),
+  STD_TORCH_CHECK(kv_cache.device() == block_table.device(),
               "kv_cache and block_table must be on the same device");
-  TORCH_CHECK(kv_cache.device() == cu_seq_lens.device(),
+  STD_TORCH_CHECK(kv_cache.device() == cu_seq_lens.device(),
               "kv_cache and cu_seq_lens must be on the same device");
-  TORCH_CHECK(head_dim % quant_block_size == 0,
+  STD_TORCH_CHECK(head_dim % quant_block_size == 0,
               "head_dim must be divisible by quant_block_size");
 
   constexpr int vec_size = 16;
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(kv_cache));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(kv_cache.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   if (num_tokens < 32) {
     CALL_CP_GATHER_INDEXER_K_QUANT_CACHE(1);
@@ -2131,25 +2883,27 @@ void cp_gather_indexer_k_quant_cache(
 // Concatenate ql_nope and q_pe into a contiguous q_out tensor for MLA/DSA.
 // Replaces torch.cat((ql_nope, q_pe), dim=-1).
 // Supports non-contiguous input tensors by using stride-aware kernel.
-void concat_mla_q(torch::Tensor& ql_nope,  // [num_tokens, num_heads, nope_dim]
-                  torch::Tensor& q_pe,     // [num_tokens, num_heads, rope_dim]
-                  torch::Tensor& q_out     // [num_tokens, num_heads, nope_dim +
+void concat_mla_q(torch::stable::Tensor& ql_nope,  // [num_tokens, num_heads, nope_dim]
+                  torch::stable::Tensor& q_pe,     // [num_tokens, num_heads, rope_dim]
+                  torch::stable::Tensor& q_out     // [num_tokens, num_heads, nope_dim +
                                            // rope_dim]
 ) {
+  DEBUG_TRACE_PARAMS(ql_nope, q_pe, q_out);
+  DEBUG_DUMP_PARAMS(ql_nope, q_pe, q_out);
   const int num_tokens = ql_nope.size(0);
   const int num_heads = ql_nope.size(1);
   const int nope_dim = ql_nope.size(2);
   const int rope_dim = q_pe.size(2);
 
-  TORCH_CHECK(nope_dim % 512 == 0, "nope_dim must be a multiple of 512, got ",
+  STD_TORCH_CHECK(nope_dim % 512 == 0, "nope_dim must be a multiple of 512, got ",
               nope_dim);
-  TORCH_CHECK(rope_dim == 64, "rope_dim must be 64, got ", rope_dim);
-  TORCH_CHECK(q_out.size(2) == nope_dim + rope_dim);
+  STD_TORCH_CHECK(rope_dim == 64, "rope_dim must be 64, got ", rope_dim);
+  STD_TORCH_CHECK(q_out.size(2) == nope_dim + rope_dim);
 
   // Innermost dimension must have stride 1 for vectorized memory access
-  TORCH_CHECK(ql_nope.stride(2) == 1, "ql_nope must have stride 1 in dim 2");
-  TORCH_CHECK(q_pe.stride(2) == 1, "q_pe must have stride 1 in dim 2");
-  TORCH_CHECK(q_out.stride(2) == 1, "q_out must have stride 1 in dim 2");
+  STD_TORCH_CHECK(ql_nope.stride(2) == 1, "ql_nope must have stride 1 in dim 2");
+  STD_TORCH_CHECK(q_pe.stride(2) == 1, "q_pe must have stride 1 in dim 2");
+  STD_TORCH_CHECK(q_out.stride(2) == 1, "q_out must have stride 1 in dim 2");
 
   if (num_tokens == 0) return;
 
@@ -2166,12 +2920,12 @@ void concat_mla_q(torch::Tensor& ql_nope,  // [num_tokens, num_heads, nope_dim]
   const int grid_size = (total_warps + warps_per_block - 1) / warps_per_block;
   const int block_size = warps_per_block * 32;
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(ql_nope));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(ql_nope.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   auto data_type = ql_nope.scalar_type();
   switch (data_type) {
-      case torch::kFloat16:
+      case torch::headeronly::ScalarType::Half:
           // Handle Float16
           vllm::ConcatMLAQKernel<half, 512><<<grid_size, block_size, 0, stream>>>(
               reinterpret_cast<half*>(q_out.mutable_data_ptr()),
@@ -2183,7 +2937,7 @@ void concat_mla_q(torch::Tensor& ql_nope,  // [num_tokens, num_heads, nope_dim]
               pe_stride_0, pe_stride_1);
           break;
 
-      case torch::kBFloat16:
+      case torch::headeronly::ScalarType::BFloat16:
           // Handle BFloat16
           vllm::ConcatMLAQKernel<__nv_bfloat16, 512><<<grid_size, block_size, 0, stream>>>(
               reinterpret_cast<__nv_bfloat16*>(q_out.mutable_data_ptr()),

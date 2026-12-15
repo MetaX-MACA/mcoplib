@@ -1,8 +1,10 @@
+#include <torch/csrc/stable/tensor.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/headeronly/util/Exception.h>
+#include "torch_utils.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
 
 #include "../../cuda_compat.h"
 #include "dispatch_utils.h"
@@ -14,6 +16,9 @@
 #include "mmq.cuh"
 #include "moe.cuh"
 #include "moe_vec.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 
 // Q8 gemv
 template <typename scalar_t>
@@ -71,14 +76,15 @@ static void quantize_row_q8_1_cuda(const scalar_t* x, void* vy, const int kx,
   }
 }
 
-torch::Tensor ggml_dequantize(torch::Tensor W,  // quant weight
+torch::stable::Tensor ggml_dequantize(torch::stable::Tensor W,  // quant weight
                               int64_t type, int64_t m, int64_t n,
-                              std::optional<at::ScalarType> const& dtype) {
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(W));
-  auto dtype_ = dtype.value_or(torch::kFloat16);
-  auto options = torch::TensorOptions().dtype(dtype_).device(W.device());
-  at::Tensor DW = torch::empty({m, n}, options);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+                              std::optional<torch::headeronly::ScalarType> const& dtype) {
+  DEBUG_TRACE_PARAMS(W, type, m, n);
+  DEBUG_DUMP_PARAMS(W, type, m, n);
+  const torch::stable::accelerator::DeviceGuard device_guard(W.get_device_index());
+  auto dtype_ = dtype.value_or(torch::headeronly::ScalarType::Half);
+  torch::stable::Tensor DW = torch::stable::new_empty(W, {m, n}, dtype_);
+  cudaStream_t stream = ::get_current_cuda_stream();
 
   VLLM_DISPATCH_FLOATING_TYPES(DW.scalar_type(), "ggml_dequantize", [&] {
     auto to_cuda = ggml_get_to_cuda<scalar_t>(type);
@@ -88,18 +94,18 @@ torch::Tensor ggml_dequantize(torch::Tensor W,  // quant weight
   return DW;
 }
 
-torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W,  // quant weight
-                                  torch::Tensor X,  // input
+torch::stable::Tensor ggml_mul_mat_vec_a8(torch::stable::Tensor W,  // quant weight
+                                  torch::stable::Tensor X,  // input
                                   int64_t type, int64_t row) {
+  DEBUG_TRACE_PARAMS(W, X, type, row);
+  DEBUG_DUMP_PARAMS(W, X, type, row);
   int col = X.sizes()[1];
   int vecs = X.sizes()[0];
   const int padded = (col + 512 - 1) / 512 * 512;
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
-  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
-  at::Tensor Y = torch::empty({vecs, row}, options);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-  options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
-  at::Tensor quant_X = torch::empty({vecs, padded / 32 * 9}, options);
+  const torch::stable::accelerator::DeviceGuard device_guard(X.get_device_index());
+  torch::stable::Tensor Y = torch::stable::new_empty(W, {vecs, row}, X.scalar_type());
+  cudaStream_t stream = ::get_current_cuda_stream();
+  torch::stable::Tensor quant_X = torch::stable::new_empty(W, {vecs, padded / 32 * 9}, torch::headeronly::ScalarType::Int);
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_vec_a8", [&] {
     quantize_row_q8_1_cuda<scalar_t>(
         (scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(), col, vecs, stream);
@@ -204,18 +210,18 @@ torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W,  // quant weight
   return Y;
 }
 
-torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
-                              torch::Tensor X,  // input
+torch::stable::Tensor ggml_mul_mat_a8(torch::stable::Tensor W,  // quant weight
+                              torch::stable::Tensor X,  // input
                               int64_t type, int64_t row) {
+  DEBUG_TRACE_PARAMS(W, X, type, row);
+  DEBUG_DUMP_PARAMS(W, X, type, row);
   int col = X.sizes()[1];
   int padded = (col + 512 - 1) / 512 * 512;
   int batch = X.sizes()[0];
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
-  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
-  at::Tensor Y = torch::empty({batch, row}, options);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-  options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
-  at::Tensor quant_X = torch::empty({batch, padded / 32 * 9}, options);
+  const torch::stable::accelerator::DeviceGuard device_guard(X.get_device_index());
+  torch::stable::Tensor Y = torch::stable::new_empty(W, {batch, row}, X.scalar_type());
+  cudaStream_t stream = ::get_current_cuda_stream();
+  torch::stable::Tensor quant_X = torch::stable::new_empty(W, {batch, padded / 32 * 9}, torch::headeronly::ScalarType::Int);
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_a8", [&] {
     quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(),
                            col, batch, stream);
@@ -276,20 +282,20 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   return Y;
 }
 
-torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
-                          torch::Tensor W,  // expert weights
-                          torch::Tensor sorted_token_ids,
-                          torch::Tensor expert_ids,
-                          torch::Tensor num_tokens_post_padded, int64_t type,
+torch::stable::Tensor ggml_moe_a8(torch::stable::Tensor X,  // input
+                          torch::stable::Tensor W,  // expert weights
+                          torch::stable::Tensor sorted_token_ids,
+                          torch::stable::Tensor expert_ids,
+                          torch::stable::Tensor num_tokens_post_padded, int64_t type,
                           int64_t row, int64_t top_k, int64_t tokens) {
+  DEBUG_TRACE_PARAMS(X, W, sorted_token_ids, expert_ids, num_tokens_post_padded, type, row, top_k, tokens);
+  DEBUG_DUMP_PARAMS(X, W, sorted_token_ids, expert_ids, num_tokens_post_padded, type, row, top_k, tokens);
   int col = X.sizes()[1];
   int padded = (col + 512 - 1) / 512 * 512;
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
-  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
-  at::Tensor Y = torch::empty({tokens * top_k, row}, options);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-  options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
-  at::Tensor quant_X = torch::empty({tokens, padded / 32 * 9}, options);
+  const torch::stable::accelerator::DeviceGuard device_guard(X.get_device_index());
+  torch::stable::Tensor Y = torch::stable::new_empty(W, {tokens * top_k, row}, X.scalar_type());
+  cudaStream_t stream = ::get_current_cuda_stream();
+  torch::stable::Tensor quant_X = torch::stable::new_empty(W, {tokens, padded / 32 * 9}, torch::headeronly::ScalarType::Int);
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_moe_a8", [&] {
     quantize_row_q8_1_cuda((scalar_t*)X.data_ptr(), (void*)quant_X.data_ptr(),
                            col, tokens, stream);
@@ -379,18 +385,18 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
   return Y;
 }
 
-torch::Tensor ggml_moe_a8_vec(torch::Tensor X,  // input
-                              torch::Tensor W,  // expert weights
-                              torch::Tensor topk_ids, int64_t top_k,
+torch::stable::Tensor ggml_moe_a8_vec(torch::stable::Tensor X,  // input
+                              torch::stable::Tensor W,  // expert weights
+                              torch::stable::Tensor topk_ids, int64_t top_k,
                               int64_t type, int64_t row, int64_t tokens) {
+  DEBUG_TRACE_PARAMS(X, W, topk_ids, top_k, type, row, tokens);
+  DEBUG_DUMP_PARAMS(X, W, topk_ids, top_k, type, row, tokens);
   int col = X.sizes()[1];
   const int padded = (col + 512 - 1) / 512 * 512;
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(X));
-  auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
-  at::Tensor Y = torch::zeros({tokens * top_k, row}, options);
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-  options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
-  at::Tensor quant_X = torch::empty({tokens, padded / 32 * 9}, options);
+  const torch::stable::accelerator::DeviceGuard device_guard(X.get_device_index());
+  torch::stable::Tensor Y = torch::stable::new_zeros(W, {tokens * top_k, row}, X.scalar_type());
+  cudaStream_t stream = ::get_current_cuda_stream();
+  torch::stable::Tensor quant_X = torch::stable::new_empty(W, {tokens, padded / 32 * 9}, torch::headeronly::ScalarType::Int);
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_moe_vec_a8", [&] {
     quantize_row_q8_1_cuda<scalar_t>((scalar_t*)X.data_ptr(),
                                      (void*)quant_X.data_ptr(), col, tokens,
@@ -516,6 +522,8 @@ torch::Tensor ggml_moe_a8_vec(torch::Tensor X,  // input
 }
 
 int64_t ggml_moe_get_block_size(int64_t type) {
+  DEBUG_TRACE_PARAMS(type);
+  DEBUG_DUMP_PARAMS(type);
   switch (type) {
     case 2:
       return MOE_X_Q4_0;

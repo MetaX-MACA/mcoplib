@@ -63,6 +63,10 @@ template<class scalar_t>
         if constexpr (std::is_same_v<scalar_t, float>) {
             key = *(int32_t*)&idx_and_weight[1];
             weight = idx_and_weight[0];
+            // A total order keeps padding out of the selected set even for NaNs.
+            // Use bits because this translation unit is built with fast-math.
+            if ((__float_as_uint(weight) & 0x7fffffffU) > 0x7f800000U)
+                weight = -INFINITY;
         } else {
             val = *(int32_t*)idx_and_weight;
         }
@@ -276,7 +280,7 @@ template<class scalar_t>
         // must use small value to fill max_cache[topks_in_block~63]
         if (wave_idx == 0 && wave_lane >= topks_in_block) {
             max_cache[wave_lane][0] = -INFINITY;
-            *((int32_t*)&max_cache[wave_lane][1]) = wave_lane;
+            *((int32_t*)&max_cache[wave_lane][1]) = NUM_EXPERTS + wave_lane;
         }
         __syncthreads();
 
@@ -286,7 +290,6 @@ template<class scalar_t>
         if (wave_idx == 0) {
             idx_and_weight[0] = max_cache[wave_lane][0];
             *((int32_t*)&idx_and_weight[1]) = *((int32_t*)&max_cache[wave_lane][1]);
-            __syncthreads();
             warpSortDescending<float, 64, 0xffffffffffffffff>(idx_and_weight, tid);
             top_k_idx = *((int32_t*)&idx_and_weight[1]);
         }
@@ -316,8 +319,10 @@ template<class scalar_t>
     {
         int tid = threadIdx.x;
         if(tid >= 32) return;
-        int last_pos = TOPK;
-        float top_k_sigmoid = global_score[top_k_idx];   // fp32 gate weight
+        constexpr int last_pos = TOPK - (NUM_SHARED_EXPERTS > 0 ? 1 : 0);
+        // Only routed output lanes have a meaningful candidate. Padding lanes
+        // must not read global_score, even though they are zeroed for the sum.
+        float top_k_sigmoid = tid < last_pos ? global_score[top_k_idx] : 0.0f;
         if(tid == (TOPK - 1)){
             if constexpr (NUM_SHARED_EXPERTS == 1)
                 top_k_idx = NUM_EXPERTS;
@@ -326,10 +331,6 @@ template<class scalar_t>
         }
         if(tid < TOPK)
             topk_indices[tid] = top_k_idx;
-        if constexpr (NUM_SHARED_EXPERTS > 0)
-            last_pos = TOPK - 1;
-        if(tid >= last_pos) // set w[TOPK-1~..]=0 when SHARE_EXPERTS>0, else set w[TOPK~..]=0
-            top_k_sigmoid = 0.f;
         float top_k_sum = top_k_sigmoid;
         for (int offset = 8; offset > 0; offset >>= 1) {
             top_k_sum += __shfl_xor_sync(0x0000ffff, top_k_sum, offset);
@@ -463,7 +464,7 @@ template<class scalar_t>
         // (run 0 + run r), sorts, writes top TOPK back to run 0.
         if (wave_idx == 0) {
             float iw[2];
-            for (int r = 1; r < MAX_RUNS; ++r) {
+            for (int r = 1; r < num_waves; ++r) {
                 // Load 2*TOPK elements into per-lane registers. Lanes 0..2*TOPK-1
                 // carry data; the rest are -inf so they sort to the end.
                 if (wave_lane < 2 * TOPK) {

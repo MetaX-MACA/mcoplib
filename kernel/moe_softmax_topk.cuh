@@ -1012,7 +1012,7 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
             // single) thread per row of the input/output matrices.
             const int idx = k * thread_row + k_idx;
             // output[idx] = max_val;
-            topk_value[threadIdx.y * k + k_idx] = max_val;
+            topk_value[(threadIdx.y * ROWS_PER_WARP + thread_row_in_warp) * k + k_idx] = max_val;
             byte_sum += max_val;
             indices[idx] = expert;
         }
@@ -1033,11 +1033,11 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE) __global__
         }
     }
 
-    __syncthreads();
+    // Only the row leader accesses its scratch slots.
     if (thread_group_idx == 0) {
         for (int k_idx = 0; k_idx < k; ++k_idx) {
             const int idx = k * thread_row + k_idx;
-            output[idx] = topk_value[threadIdx.y * k + k_idx] / byte_sum;
+            output[idx] = topk_value[(threadIdx.y * ROWS_PER_WARP + thread_row_in_warp) * k + k_idx] / byte_sum;
         }
     }
 }
@@ -1230,27 +1230,24 @@ __global__ void selectTopKSoftmax(
         bitonicSort<scalar_t, index_t, true, sortBlockSize>(topKSlice, indicesSlice, K);
     }
     __syncthreads();
-    scalar_t max_val = -9999;
-    scalar_t sum_val = 0.0f;
-
     if (threadIdx.x >= 64) return;
 
+    // The selected logits are already sorted; rank zero is the maximum.
+    const float max_val = static_cast<float>(topKSlice[0]);
+    float sum_val = 0.0f;
     for (int idx = threadIdx.x; idx < K; idx += 64) {
-        scalar_t weights_ = topKSlice[idx];
-        index_t indices_ = indicesSlice[idx];
-        indicesSliceOut[idx] = indices_;
-        max_val = max(max_val, weights_);
-        sum_val += __builtin_expf(weights_);
+        const float logit = static_cast<float>(topKSlice[idx]);
+        indicesSliceOut[idx] = indicesSlice[idx];
+        sum_val += __builtin_expf(logit - max_val);
     }
     for (int stride = 32; stride > 0; stride >>= 1) {
-        max_val = max(SHFL_XOR_SYNC_WIDTH(max_val, stride, 64), max_val);
-        sum_val += __shfl_xor_sync(0xffffffffffffffff, sum_val, stride);
+        sum_val += __shfl_xor_sync(0xffffffffffffffffULL, sum_val, stride, 64);
     }
-    
+
+    const float inv_sum = 1.0f / sum_val;
     for (int idx = threadIdx.x; idx < K; idx += 64) {
-        scalar_t res_weight = topKSlice[idx];
-        res_weight = __builtin_expf(res_weight - max_val) / (sum_val * __builtin_expf(-max_val));
-        topKSliceOut[idx] = res_weight;
+        const float logit = static_cast<float>(topKSlice[idx]);
+        topKSliceOut[idx] = static_cast<scalar_t>(__builtin_expf(logit - max_val) * inv_sum);
     }
 }
 
@@ -1308,7 +1305,7 @@ void fusedSoftmaxTopk(const scalar_t* __restrict__ input,
             const int e = VECTORIZED_LAYOUT
                 ? (i / VEC) * (WAVE * VEC) + lane * VEC + (i % VEC)
                 : lane + i * WAVE;
-            vals[i] = (e < num_experts) ? (float)row_ptr[e] : -FLT_MAX;
+            vals[i] = (e < num_experts) ? (float)row_ptr[e] : -INFINITY;
         }
     }
 
@@ -1342,7 +1339,7 @@ void fusedSoftmaxTopk(const scalar_t* __restrict__ input,
             const int e = VECTORIZED_LAYOUT
                 ? (i / VEC) * (WAVE * VEC) + lane * VEC + (i % VEC)
                 : lane + i * WAVE;
-            if (e == best_e) vals[i] = -FLT_MAX;
+            if (e == best_e) vals[i] = -INFINITY;
         }
     }
 
@@ -1569,7 +1566,7 @@ void fusedSoftmaxTopk16(const scalar_t* __restrict__ input,
             const int e = VECTORIZED_LAYOUT
                 ? (i / VEC) * (SUBW * VEC) + lane * VEC + (i % VEC)
                 : lane + i * SUBW;
-            vals[i] = (e < num_experts) ? (float)row_ptr[e] : -FLT_MAX;
+            vals[i] = (e < num_experts) ? (float)row_ptr[e] : -INFINITY;
         }
     }
 
@@ -1577,7 +1574,7 @@ void fusedSoftmaxTopk16(const scalar_t* __restrict__ input,
     int   sel_id[MAX_K];
 #pragma unroll
     for (int kk = 0; kk < MAX_K; ++kk) {
-        float best = -FLT_MAX;
+        float best = -INFINITY;
         int   best_e = num_experts;
 #pragma unroll
         for (int i = 0; i < VPT; ++i) {
@@ -1610,7 +1607,7 @@ void fusedSoftmaxTopk16(const scalar_t* __restrict__ input,
             const int e = VECTORIZED_LAYOUT
                 ? (i / VEC) * (SUBW * VEC) + lane * VEC + (i % VEC)
                 : lane + i * SUBW;
-            if (e == best_e) vals[i] = -FLT_MAX;
+            if (e == best_e) vals[i] = -INFINITY;
         }
     }
 
@@ -1863,7 +1860,7 @@ void fusedSoftmaxTopk8Bitonic(
         b[6]=makePackedTopK(v3.z,b3+2); b[7]=makePackedTopK(v3.w,b3+3);
         sort8_desc_packed(b);
     } else {
-        const float nf = -FLT_MAX;
+        const float nf = -INFINITY;
         v0.x=(b0<num_experts)?(float)row_ptr[b0]:nf;   v0.y=(b0+1<num_experts)?(float)row_ptr[b0+1]:nf;
         v0.z=(b0+2<num_experts)?(float)row_ptr[b0+2]:nf; v0.w=(b0+3<num_experts)?(float)row_ptr[b0+3]:nf;
         v1.x=(b1<num_experts)?(float)row_ptr[b1]:nf;   v1.y=(b1+1<num_experts)?(float)row_ptr[b1+1]:nf;
@@ -2006,14 +2003,14 @@ void fusedSoftmaxTopk16Vpt8BitonicF32(
         ldg_b128_reg_async(cast_b128(&v1)[0], const_cast<scalar_t*>(row_ptr + base1), true, true);
         arrive_gvmcnt(0);
     } else {
-        v0.x = (base0 < num_experts) ? (float)row_ptr[base0] : -FLT_MAX;
-        v0.y = (base0 + 1 < num_experts) ? (float)row_ptr[base0 + 1] : -FLT_MAX;
-        v0.z = (base0 + 2 < num_experts) ? (float)row_ptr[base0 + 2] : -FLT_MAX;
-        v0.w = (base0 + 3 < num_experts) ? (float)row_ptr[base0 + 3] : -FLT_MAX;
-        v1.x = (base1 < num_experts) ? (float)row_ptr[base1] : -FLT_MAX;
-        v1.y = (base1 + 1 < num_experts) ? (float)row_ptr[base1 + 1] : -FLT_MAX;
-        v1.z = (base1 + 2 < num_experts) ? (float)row_ptr[base1 + 2] : -FLT_MAX;
-        v1.w = (base1 + 3 < num_experts) ? (float)row_ptr[base1 + 3] : -FLT_MAX;
+        v0.x = (base0 < num_experts) ? (float)row_ptr[base0] : -INFINITY;
+        v0.y = (base0 + 1 < num_experts) ? (float)row_ptr[base0 + 1] : -INFINITY;
+        v0.z = (base0 + 2 < num_experts) ? (float)row_ptr[base0 + 2] : -INFINITY;
+        v0.w = (base0 + 3 < num_experts) ? (float)row_ptr[base0 + 3] : -INFINITY;
+        v1.x = (base1 < num_experts) ? (float)row_ptr[base1] : -INFINITY;
+        v1.y = (base1 + 1 < num_experts) ? (float)row_ptr[base1 + 1] : -INFINITY;
+        v1.z = (base1 + 2 < num_experts) ? (float)row_ptr[base1 + 2] : -INFINITY;
+        v1.w = (base1 + 3 < num_experts) ? (float)row_ptr[base1 + 3] : -INFINITY;
     }
 
     // Keep local (value, expert) pairs for index recovery; reduce values only.
@@ -2347,16 +2344,16 @@ void fusedSoftmaxTopk16Vpt8Tournament(
         const int winner_slot = winner_id & 3;
         if (lane == winner_lane) {
             if (winner_half == 0) {
-                if (winner_slot == 0) v0.x = -FLT_MAX;
-                if (winner_slot == 1) v0.y = -FLT_MAX;
-                if (winner_slot == 2) v0.z = -FLT_MAX;
-                if (winner_slot == 3) v0.w = -FLT_MAX;
+                if (winner_slot == 0) v0.x = -INFINITY;
+                if (winner_slot == 1) v0.y = -INFINITY;
+                if (winner_slot == 2) v0.z = -INFINITY;
+                if (winner_slot == 3) v0.w = -INFINITY;
                 head0 = argmax4(v0, base0);
             } else {
-                if (winner_slot == 0) v1.x = -FLT_MAX;
-                if (winner_slot == 1) v1.y = -FLT_MAX;
-                if (winner_slot == 2) v1.z = -FLT_MAX;
-                if (winner_slot == 3) v1.w = -FLT_MAX;
+                if (winner_slot == 0) v1.x = -INFINITY;
+                if (winner_slot == 1) v1.y = -INFINITY;
+                if (winner_slot == 2) v1.z = -INFINITY;
+                if (winner_slot == 3) v1.w = -INFINITY;
                 head1 = argmax4(v1, base1);
             }
         }

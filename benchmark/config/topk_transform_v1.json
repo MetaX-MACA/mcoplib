@@ -1,0 +1,9 @@
+{
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "batch": [1, 64, 256],
+    "seq_len": [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072],
+    "topk": 512,
+    "page_size": 16,
+    "dtype": "float32",
+    "samples": 100
+}

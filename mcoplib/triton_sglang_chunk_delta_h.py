@@ -6,21 +6,24 @@ The public K=V=128 path uses the retained BV=64, four-warp specialization.
 The original SGLang BV=32, four-warp configuration remains available as an
 explicit baseline. Other K/V shapes retain the conservative baseline launch.
 
-Three K=V=128 launches are specialized, in this precedence order:
+K=V=128 launches use these specializations:
 
-1. ``_chunk_gated_delta_rule_fwd_kernel_h_k128_single_chunk`` for a single
+1. On MetaX C500, ``_chunk_gated_delta_rule_fwd_kernel_h_k128_fused`` with
+   BV=32 for the N=4, H=Hg=12, T=8192 packed production family;
+2. ``_chunk_gated_delta_rule_fwd_kernel_h_k128_single_chunk`` for a single
    whole chunk at N=1, H=Hg=8;
-2. ``_chunk_gated_delta_rule_fwd_kernel_h_k128_fused`` for N=1, H=Hg=8;
-3. ``_chunk_gated_delta_rule_fwd_kernel_h_k128_tailfree`` when every sequence
+3. ``_chunk_gated_delta_rule_fwd_kernel_h_k128_fused`` for N=1, H=Hg=8;
+4. ``_chunk_gated_delta_rule_fwd_kernel_h_k128_tailfree`` when every sequence
    length is a whole number of chunks: it drops all ``boundary_check`` work and
    keeps the recurrent state transposed as ``[64, BV]`` so the loop needs no
    ``tl.trans``.
 
-Everything else, including every ragged launch, uses
-``chunk_gated_delta_rule_fwd_kernel_h_blockdim64`` unchanged.
+Other launches use ``chunk_gated_delta_rule_fwd_kernel_h_blockdim64``.
 """
 
+import ctypes
 import functools
+import os
 from typing import Any, Callable, Optional, Tuple
 
 import torch
@@ -29,6 +32,41 @@ import triton.language as tl
 
 
 CHUNK_SIZE = 64
+
+
+@functools.lru_cache(maxsize=None)
+def _get_maca_arch(device_index: int) -> Optional[str]:
+    """Query the MACA ISA per logical device; unknown devices fail closed."""
+    try:
+        if triton.runtime.driver.active.get_current_target().backend != "maca":
+            return None
+        runtime = ctypes.CDLL(os.path.join(
+            os.environ.get("MACA_PATH", "/opt/maca"), "lib", "libmcruntime.so"))
+        query = runtime.mcExtDeviceGetAttribute
+        query.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        query.restype = ctypes.c_int
+        major, minor = ctypes.c_int(), ctypes.c_int()
+        if query(ctypes.byref(major), 6, device_index) != 0:
+            return None
+        if query(ctypes.byref(minor), 7, device_index) != 0:
+            return None
+        return f"xcore{major.value:02d}{minor.value:02d}"
+    except (OSError, AttributeError, RuntimeError):
+        return None
+
+
+@functools.lru_cache(maxsize=None)
+def _is_metax_c500(device_index: int) -> bool:
+    """Return whether a logical CUDA/MACA device is a MetaX C500.
+
+    The packed H=12 specialization has opposite performance behavior on C500
+    and C600-U. Cache the device-name lookup per logical device so launch-time
+    dispatch supports heterogeneous multi-GPU processes without repeatedly
+    querying the runtime.
+    """
+
+    device_name = torch.cuda.get_device_name(device_index).upper()
+    return "METAX" in device_name and "C500" in device_name
 
 
 def _tensor_cache(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -773,6 +811,110 @@ def _launch_chunk_gated_delta_rule_fwd_h(
             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
         NT = total_chunks or int(chunk_offsets[-1].item())
 
+    device_index = k.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+
+    # C500 T64/H64: the generic BV32/two-warp tile reduces the state
+    # footprint versus the BV64 tail-free path. Other platforms keep their
+    # existing specialization and launch configuration.
+    if (
+        B == 1 and T == 64 and N == 1 and NT == 1
+        and H == Hg == 64 and K == V == 128
+        and block_v == 64 and num_warps == 4 and num_stages == 1
+        and use_exp2 and g is None and gk is not None and v_new is not None
+        and cu_seqlens is not None
+        and initial_state.shape == (64, 64, 128, 128)
+        and initial_state.dtype == gk.dtype == torch.float32
+        and k.dtype == w.dtype == u.dtype == h.dtype == v_new.dtype == torch.bfloat16
+        and k.is_contiguous() and w.is_contiguous() and u.is_contiguous()
+        and gk.is_contiguous() and initial_state.is_contiguous()
+        and _get_maca_arch(device_index) in ("xcore1000", "xcore1008")
+    ):
+        block_v, num_warps = 32, 2
+
+    # Further C500 ticket configurations: smaller generic tiles for short
+    # sequences, and BV32 for the measured H8 multi-sequence contracts.
+    # Select the configuration here; apply it only in the ISA-specific branch.
+    c500_ticket_config = None
+    if (
+        B == 1 and H == Hg and H in (8, 64) and K == V == 128
+        and block_v == 64 and num_warps == 4 and num_stages == 1
+        and use_exp2 and g is None and gk is not None and v_new is not None
+        and cu_seqlens is not None
+        and initial_state.shape == (307 if H == 8 else 64, H, 128, 128)
+        and initial_state.dtype == gk.dtype == torch.float32
+        and k.dtype == w.dtype == u.dtype == h.dtype == v_new.dtype == torch.bfloat16
+        and initial_state_indices.dtype == cu_seqlens.dtype == torch.int32
+        and chunk_offsets.dtype == torch.int64
+        and k.is_contiguous() and w.is_contiguous() and u.is_contiguous()
+        and gk.is_contiguous() and initial_state.is_contiguous()
+    ):
+        if H == 8:
+            if N == 1 and NT == 1 and T in (1, 4, 17, 19):
+                c500_ticket_config = (16, 4)
+            elif (T, N, NT) in (
+                (8192, 2, 128), (8192, 3, 128), (8192, 4, 128),
+                (8164, 3, 128), (8130, 4, 128), (8170, 4, 128),
+                (5056, 2, 79), (8177, 2, 128), (8141, 2, 128),
+                (8133, 2, 128), (8148, 2, 128), (8149, 2, 128),
+                (5092, 2, 80),
+            ):
+                c500_ticket_config = (32, 4)
+        elif N == 1 and NT == 1 and T in (1, 13, 17, 19, 36, 41, 49):
+            c500_ticket_config = (32, 2)
+
+    use_c500_h8_tailfree_bv32 = False
+    if (
+        c500_ticket_config is not None
+        and _get_maca_arch(device_index) in ("xcore1000", "xcore1008")
+    ):
+        block_v, num_warps = c500_ticket_config
+        use_c500_h8_tailfree_bv32 = H == 8 and N > 1
+
+    # On C500, the packed H=12 production family benefits from the fused K=128
+    # operand path at BV=32. C600-U regresses on that path, so it and unmeasured
+    # devices retain the generic BV=64 kernel.
+    use_k128_packed_h12 = (
+        _is_metax_c500(device_index)
+        and K == 128
+        and V == 128
+        and T == 8192
+        and N == 4
+        and H == 12
+        and Hg == 12
+        and block_v == 64
+        and num_warps == 4
+        and num_stages == 1
+        and g is None
+        and gk is not None
+        and v_new is not None
+        and cu_seqlens is not None
+    )
+    if use_k128_packed_h12:
+        _chunk_gated_delta_rule_fwd_kernel_h_k128_fused[(4, N * H)](
+            k=k,
+            v=u,
+            w=w,
+            v_new=v_new,
+            gk=gk,
+            h=h,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            stride_init_state=stride_init_state,
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            T=T,
+            H=H,
+            Hg=Hg,
+            BV=32,
+            NT_BUCKET=0 if NT <= 32 else (1 if NT <= 128 else 2),
+            USE_EXP2=use_exp2,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return
+
     use_k128_fused = (
         K == 128
         and V == 128
@@ -808,9 +950,10 @@ def _launch_chunk_gated_delta_rule_fwd_h(
         return
 
     if use_k128_fused:
-        # The long recurrent shape benefits from twice as many independent
-        # V tiles. Short single-chunk shapes stay on the BV64 kernel above.
-        k128_long_bv = 32
+        # C500 H8/T8192 has only 32 CTAs at BV32 for 104 APs. Use BV16
+        # on this exact shape to expose 64 independent V tiles/head programs;
+        # other devices and shapes keep the retained BV32 configuration.
+        k128_long_bv = 16 if _is_metax_c500(device_index) and T == 8192 else 32
         _chunk_gated_delta_rule_fwd_kernel_h_k128_fused[
             (triton.cdiv(V, k128_long_bv), N * H)
         ](
@@ -836,14 +979,13 @@ def _launch_chunk_gated_delta_rule_fwd_h(
         )
         return
 
-    # Tail-free K=V=128 specialization. Restricted to the exact contract that
-    # was measured (gk-only, BV=64, four warps, one stage) and to launches
-    # where every sequence length is a whole number of chunks; every other
-    # launch keeps the general kernel unchanged.
+    # Tail-free K=V=128 specialization: the retained BV64 configuration, or
+    # the ISA-gated C500 H8 BV32 configuration above. Both use four warps and
+    # one stage, and require whole chunks in every sequence.
     use_k128_tailfree = (
         K == 128
         and V == 128
-        and block_v == 64
+        and (block_v == 64 or use_c500_h8_tailfree_bv32)
         and num_warps == 4
         and num_stages == 1
         and g is None

@@ -61,7 +61,7 @@ __device__ __forceinline__ bool wait_for_epoch(const uint32_t* ptr,
 
 inline void check_cuda_launch(const char* operation) {
   cudaError_t error = cudaGetLastError();
-  TORCH_CHECK(error == cudaSuccess,
+  STD_TORCH_CHECK(error == cudaSuccess,
                   std::string(operation) +
                       " kernel launch failed: " + cudaGetErrorString(error));
 }

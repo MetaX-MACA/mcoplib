@@ -67,7 +67,7 @@ __global__ void count_nonzero_no_mask_kernel(const T* __restrict input, D* __res
     count = ScanWarp<D>(count);
     int warp_id = threadIdx.x >> 6;
     int lane_id = threadIdx.x & 63;
-    if(lane_id == 0) {
+    if(lane_id == 63) {
         acc_buffer[warp_id] = count;
     }
     __syncthreads();
@@ -120,7 +120,7 @@ __global__ void count_nonzero_mask_kernel(const T* __restrict input, const unsig
     count = ScanWarp<D>(count);
     int warp_id = threadIdx.x >> 6;
     int lane_id = threadIdx.x & 63;
-    if(lane_id == 0) {
+    if(lane_id == 63) {
         acc_buffer[warp_id] = count;
     }
     __syncthreads();

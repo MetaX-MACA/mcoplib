@@ -35,6 +35,8 @@ limitations under the License.
 #include <cstdint>
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 // ============================================================================
 // Platform-compatible type aliases
@@ -197,7 +199,7 @@ struct FusedQNormRopeParams {
   const void* __restrict__ q_input;
   void* __restrict__ q_output;
   const float* __restrict__ freqs_cis;
-  const int32_t* __restrict__ positions;
+  const void* __restrict__ positions;
   int64_t q_input_stride_batch;
   int64_t q_output_stride_batch;
   uint32_t batch_size;
@@ -245,7 +247,7 @@ __global__ __launch_bounds__(kFusedQBlockSize, 16) void fused_q_norm_rope_kernel
       static_cast<const bf16_t*>(params.q_input) + batch_id * params.q_input_stride_batch + head_id * kHeadDim;
   const auto output_ptr =
       static_cast<bf16_t*>(params.q_output) + batch_id * params.q_output_stride_batch + head_id * kHeadDim;
-  const auto position = params.positions[batch_id];
+  const auto position = static_cast<const int32_t*>(params.positions)[batch_id];
 
   __shared__ Storage s_rope[kFusedQNumWarps][kRopeSize];
 
@@ -309,6 +311,149 @@ __global__ __launch_bounds__(kFusedQBlockSize, 16) void fused_q_norm_rope_kernel
   bf16x2_t rotated = __float22bfloat162_rn(make_float2(rot_real, rot_imag));
   auto out_elem = reinterpret_cast<bf16x2_t*>(output_ptr + (kHeadDim - kRopeDim));
   out_elem[lane_id] = rotated;
+}
+constexpr int kWarp = 64;
+constexpr int kLPH = 8;      // 每个 head 用 8 个 lane，归约只需 3 级 shuffle
+constexpr int kBlock = 256;  // 4 个 warp
+constexpr int kBPS = 16;     // 每个 SM 发 16 个 block
+
+struct DivModFast {
+  DivModFast(int d = 1) {
+    d_ = (d == 0) ? 1 : d;
+    for (l_ = 0;; ++l_) {
+      if ((1U << l_) >= d_) break;
+    }
+    uint64_t one = 1;
+    uint64_t m = ((one << 32) * ((one << l_) - d_)) / d_ + 1;
+    m_ = static_cast<uint32_t>(m);
+  }
+  __device__ __inline__ int div(int idx) const {
+    uint32_t tm = __umulhi(m_, idx);
+    return (tm + idx) >> l_;
+  }
+  uint32_t d_;
+  uint32_t l_;
+  uint32_t m_;
+};
+
+constexpr static uint32_t seil = 0x03020706u;
+__device__ __forceinline__ void f32x2_cvt_bf16x2(uint32_t& dst, float src[2]) {
+  uint32_t tmp[2];
+  tmp[0] = __builtin_mxc_ubfe(*(reinterpret_cast<uint32_t*>(src)), 16, 1);
+  tmp[0] = tmp[0] + *reinterpret_cast<uint32_t*>(src);
+  tmp[0] = (uint32_t)0x7fff + tmp[0];
+  tmp[1] = __builtin_mxc_ubfe(*(reinterpret_cast<uint32_t*>(src + 1)), 16, 1);
+  tmp[1] = tmp[1] + *(reinterpret_cast<uint32_t*>(src + 1));
+  tmp[1] = (uint32_t)0x7fff + tmp[1];
+  dst = __builtin_mxc_byte_perm(tmp[0], tmp[1], seil);
+}
+
+__device__ __forceinline__ bf16x2_t float2_to_bf16x2(float a, float b) {
+  float s[2] = {a, b};
+  uint32_t u;
+  f32x2_cvt_bf16x2(u, s);
+  return *reinterpret_cast<bf16x2_t*>(&u);
+}
+
+// 每个 warp 同时处理 64/LPH = 8 个 head；
+// lane 负责的 16B 块号 = sl + LPH*k (k < C)，同一个 head 的 8 个 lane 读连续的 128B
+template <int64_t HD, int64_t RD, typename PosT>
+__global__ __launch_bounds__(kBlock) void fused_q_norm_rope_fast_kernel(
+    const __grid_constant__ FusedQNormRopeParams params, const DivModFast head_div) {
+  constexpr int kVec = 16 / sizeof(bf16x2_t);   // 4
+  constexpr int NCH = HD / (2 * kVec);
+  constexpr int C = NCH / kLPH;
+  constexpr int SG = kWarp / kLPH;
+  constexpr int WPB = kBlock / kWarp;
+  constexpr int RC0 = (HD - RD) / (2 * kVec);
+  constexpr int KR0 = RC0 / kLPH;
+  constexpr int NKR = C - KR0;
+  constexpr float kInvH = 1.0f / float(HD);
+  static_assert(C * kLPH == NCH, "bad head_dim");
+  static_assert(RD % (2 * kVec) == 0 && RD <= HD, "bad rope_dim");
+
+  using Vec = AlignedVec<bf16x2_t, kVec>;
+  using FVec = AlignedVec<float, 2 * kVec>;
+
+  const int lane = threadIdx.x & (kWarp - 1);
+  const int sub = lane / kLPH;
+  const int sl = lane & (kLPH - 1);
+
+  const uint32_t H = params.num_q_heads;
+  const uint32_t total = params.batch_size * H;
+  const PosT* __restrict__ pos = static_cast<const PosT*>(params.positions);
+  const bf16_t* __restrict__ qin = static_cast<const bf16_t*>(params.q_input);
+  bf16_t* __restrict__ qout = static_cast<bf16_t*>(params.q_output);
+  const float* __restrict__ freqs = params.freqs_cis;
+  const float eps = params.eps;
+  const uint32_t stride = gridDim.x * WPB * SG;
+
+  for (uint32_t base = (blockIdx.x * WPB + threadIdx.x / kWarp) * SG; base < total; base += stride) {
+    const uint32_t w = base + sub;
+    const bool valid = w < total;
+    const uint32_t ww = valid ? w : 0u;
+    const uint32_t b = head_div.div(ww);
+    const uint32_t h = ww - b * H;
+    const bf16_t* in = qin + int64_t(b) * params.q_input_stride_batch + int64_t(h) * HD;
+    bf16_t* out = qout + int64_t(b) * params.q_output_stride_batch + int64_t(h) * HD;
+
+
+    Vec x[C];
+    FVec f[NKR];
+    if (valid) {
+#pragma unroll
+      for (int k = 0; k < C; ++k) x[k].load(in, sl + kLPH * k);
+      const float* fp = freqs + int64_t(pos[b]) * RD;
+#pragma unroll
+      for (int r = 0; r < NKR; ++r) {
+        const int c = sl + kLPH * (KR0 + r);
+        if (c >= RC0) f[r].load(fp, c - RC0);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < C; ++k)
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) *reinterpret_cast<uint32_t*>(&x[k][j]) = 0u;
+    }
+
+    float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < C; ++k) {
+#pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        const float2 v = __bfloat1622float2(x[k][j]);
+        s0 = fmaf(v.x, v.x, s0);
+        s1 = fmaf(v.y, v.y, s1);
+      }
+    }
+    float ss = s0 + s1;
+#pragma unroll
+    for (int off = kLPH >> 1; off > 0; off >>= 1)
+      ss += __shfl_xor_sync(0xffffffffffffffffULL, ss, off);
+
+    if (!valid) continue;
+    const float inv = rsqrtf(fmaf(ss, kInvH, eps));
+
+#pragma unroll
+    for (int k = 0; k < C; ++k) {
+      Vec o;
+#pragma unroll
+      for (int j = 0; j < kVec; ++j) {
+        const float2 v = __bfloat1622float2(x[k][j]);
+        o[j] = float2_to_bf16x2(v.x * inv, v.y * inv);
+      }
+      if (k >= KR0 && (sl + kLPH * k) >= RC0) {
+        const FVec& ff = f[k >= KR0 ? k - KR0 : 0];
+#pragma unroll
+        for (int j = 0; j < kVec; ++j) {
+          const float2 v = __bfloat1622float2(o[j]);
+          const float fr = ff[2 * j], fi = ff[2 * j + 1];
+          o[j] = float2_to_bf16x2(v.x * fr - v.y * fi, v.x * fi + v.y * fr);
+        }
+      }
+      o.store(out, sl + kLPH * k);
+    }
+  }
 }
 
 // ============================================================================
@@ -523,25 +668,95 @@ __global__ __launch_bounds__(kFusedQBlockSize, 16) void fused_q_indexer_rope_had
   }
 }
 
+// ============================================================================
+// Kernel 4: Fused Q RoPE + K RoPE 
+// ============================================================================
+typedef __NATIVE_VECTOR__(4, unsigned int) v4u32; 
+constexpr int ROPE_DIM = 64; 
+template <typename T, typename P>
+__global__ void qk_rope_kernel(T* __restrict__ q, int64_t q_stride, int64_t q_num_heads_stride, int qv,
+                               T* __restrict__ k, int64_t k_stride, int64_t k_num_heads_stride, int kv,
+                               const float* __restrict__ freqs, int64_t f_stride,
+                               const P* __restrict__ pos, float sign) {
+  constexpr int VEC = 16 / sizeof(T);
+  constexpr int VPH = ROPE_DIM / VEC;
+  constexpr int UNROLL = sizeof(T) == 4 ? 4 : 2; 
+  const int lane = threadIdx.x, rt = blockDim.x, row = blockIdx.x;
+  const int tot = qv + kv;
+
+  float f[VEC];                                    // VEC/2 个复数 (cos, sin)
+  const float* fp = freqs + (int64_t)pos[row] * f_stride + (lane % VPH) * VEC;
+#pragma unroll
+  for (int j = 0; j < VEC; j += 4)
+    *reinterpret_cast<float4*>(f + j) = *reinterpret_cast<const float4*>(fp + j);
+
+  T* q_row = q + (int64_t)row * q_stride;
+  T* k_row = k + (int64_t)row * k_stride;
+
+  for (int base = lane; base < tot; base += rt * UNROLL) {
+    v4u32 r[UNROLL];
+    T* p[UNROLL];
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+      const int v = base + u * rt;
+     if (v < qv) {
+        p[u] = q_row + (int64_t)(v / VPH) * q_num_heads_stride + (v % VPH) * VEC;
+      } else if (v < tot) {
+        const int kvi = v - qv;
+        p[u] = k_row + (int64_t)(kvi / VPH) * k_num_heads_stride + (kvi % VPH) * VEC;
+      } else {
+        p[u] = nullptr;
+      }
+      if (p[u]) r[u] = *reinterpret_cast<const v4u32*>(p[u]);
+    }
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u) {
+      if (!p[u]) continue;
+      T* x = reinterpret_cast<T*>(&r[u]);
+#pragma unroll
+      for (int j = 0; j < VEC; j += 2) {
+        const float x0 = static_cast<float>(x[j]), x1 = static_cast<float>(x[j + 1]);
+        const float c = f[j], s = sign * f[j + 1];
+        x[j]     = static_cast<T>(x0 * c - x1 * s);
+        x[j + 1] = static_cast<T>(x0 * s + x1 * c);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < UNROLL; ++u)
+      if (p[u]) *reinterpret_cast<v4u32*>(p[u]) = r[u];
+  }
+}
 }  // anonymous namespace
 
 // ============================================================================
 // Host-side launchers (PyTorch C++ extension API)
 // ============================================================================
 
+inline const cudaDeviceProp& GetDeviceProp() {
+  static cudaDeviceProp prop = [] {
+    cudaDeviceProp p;
+    cudaGetDeviceProperties(&p, 0);
+    return p;
+  }();
+  return prop;
+}
 void dsv4_fused_q_norm_rope(
     const at::Tensor& q_input,
     at::Tensor& q_output,
     const at::Tensor& freqs_cis,
     const at::Tensor& positions,
     double eps) {
+  DEBUG_TRACE_PARAMS(q_input, q_output, freqs_cis, positions, eps);
+  DEBUG_DUMP_PARAMS(q_input, q_output, freqs_cis, positions, eps);
   TORCH_CHECK(q_input.is_cuda(), "q_input must be a CUDA tensor");
   TORCH_CHECK(q_output.is_cuda(), "q_output must be a CUDA tensor");
   TORCH_CHECK(q_input.scalar_type() == at::ScalarType::BFloat16, "q_input must be bfloat16");
   TORCH_CHECK(q_output.scalar_type() == at::ScalarType::BFloat16, "q_output must be bfloat16");
   TORCH_CHECK(q_input.dim() == 3, "q_input must be 3D: (B, H, D)");
   TORCH_CHECK(q_output.dim() == 3, "q_output must be 3D: (B, H, D)");
-  TORCH_CHECK(positions.scalar_type() == at::ScalarType::Int, "positions must be int32");
+  TORCH_CHECK(
+      positions.scalar_type() == at::ScalarType::Int || positions.scalar_type() == at::ScalarType::Long,
+      "positions must be int32 or int64");
 
   const int64_t B = q_input.size(0);
   const int64_t H = q_input.size(1);
@@ -551,14 +766,14 @@ void dsv4_fused_q_norm_rope(
   TORCH_CHECK(q_input.stride(2) == 1 && q_output.stride(2) == 1, "last dim must be contiguous");
   TORCH_CHECK(q_input.stride(1) == D && q_output.stride(1) == D, "head dim must be contiguous");
 
-  if (B == 0) return;
+  if (B == 0 || H == 0) return;
 
   const auto stream = at::cuda::getCurrentCUDAStream(q_input.get_device());
   const auto params = FusedQNormRopeParams{
       .q_input = q_input.data_ptr(),
       .q_output = q_output.data_ptr(),
       .freqs_cis = freqs_cis.data_ptr<float>(),
-      .positions = positions.data_ptr<int32_t>(),
+      .positions = positions.data_ptr(),
       .q_input_stride_batch = q_input.stride(0),
       .q_output_stride_batch = q_output.stride(0),
       .batch_size = static_cast<uint32_t>(B),
@@ -567,9 +782,34 @@ void dsv4_fused_q_norm_rope(
   };
   const uint32_t total_works = static_cast<uint32_t>(B * H);
   const uint32_t num_blocks = CEILDIV(total_works, kFusedQNumWarps);
+  constexpr int64_t kRopeDim = 64;
+
+  if (D == 512) {
+    constexpr int kVec = 16 / sizeof(bf16_t);
+    const bool ok = freqs_cis.scalar_type() == at::ScalarType::Float && freqs_cis.is_contiguous() &&
+                    freqs_cis.size(-1) == kRopeDim && positions.is_contiguous() &&
+                    q_input.stride(0) % kVec == 0 && q_output.stride(0) % kVec == 0 &&
+                    total_works < (1u << 31) &&
+                    reinterpret_cast<uintptr_t>(params.q_input) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(params.q_output) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(params.freqs_cis) % 32 == 0;
+    if (ok) {
+      cudaDeviceProp prop = GetDeviceProp();
+      constexpr uint32_t per_block = (kBlock / kWarp) * (kWarp / kLPH);
+      const uint32_t cap = prop.multiProcessorCount * kBPS;
+      const uint32_t grid = std::max(1u, std::min(CEILDIV(total_works, per_block), cap));
+      const DivModFast head_div(params.num_q_heads);
+      if (positions.scalar_type() == at::ScalarType::Long){
+        fused_q_norm_rope_fast_kernel<512, 64, int64_t><<<grid, kBlock, 0, stream>>>(params, head_div);
+      }
+      else {
+        fused_q_norm_rope_fast_kernel<512, 64, int32_t><<<grid, kBlock, 0, stream>>>(params, head_div);
+      }
+      return;
+    }
+  }
 
   // Dispatch on head_dim. DeepSeek V4 uses D=192 with kRopeDim=64.
-  constexpr int64_t kRopeDim = 64;
   switch (D) {
     case 128:
       fused_q_norm_rope_kernel<128, kRopeDim><<<num_blocks, kFusedQBlockSize, 0, stream>>>(params);
@@ -591,6 +831,8 @@ void dsv4_fused_k_norm_rope_flashmla(
     at::Tensor& kvcache,
     double eps,
     int64_t page_size) {
+  DEBUG_TRACE_PARAMS(kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, page_size);
+  DEBUG_DUMP_PARAMS(kv, kv_weight, freqs_cis, positions, out_loc, kvcache, eps, page_size);
   TORCH_CHECK(kv.is_cuda(), "kv must be a CUDA tensor");
   TORCH_CHECK(kv.scalar_type() == at::ScalarType::BFloat16, "kv must be bfloat16");
   TORCH_CHECK(kv.dim() == 2, "kv must be 2D: (B, D)");
@@ -669,6 +911,8 @@ void dsv4_fused_q_indexer_rope_hadamard_quant(
     double weight_scale,
     const at::Tensor& freqs_cis,
     const at::Tensor& positions) {
+  DEBUG_TRACE_PARAMS(q_input, q_fp8, weight, weights_out, weight_scale, freqs_cis, positions);
+  DEBUG_DUMP_PARAMS(q_input, q_fp8, weight, weights_out, weight_scale, freqs_cis, positions);
   TORCH_CHECK(q_input.is_cuda(), "q_input must be a CUDA tensor");
   TORCH_CHECK(q_input.scalar_type() == at::ScalarType::BFloat16, "q_input must be bfloat16");
   TORCH_CHECK(q_input.dim() == 3, "q_input must be 3D: (B, H, D)");
@@ -701,4 +945,73 @@ void dsv4_fused_q_indexer_rope_hadamard_quant(
   const uint32_t num_blocks = CEILDIV(total_works, kFusedQNumWarps);
 
   fused_q_indexer_rope_hadamard_quant_kernel<<<num_blocks, kFusedQBlockSize, 0, stream>>>(params);
+}
+
+inline int64_t head_stride(const torch::Tensor& x) {
+  return (x.dim() == 2 || x.size(1) == 1) ? ROPE_DIM : x.stride(1);
+}
+
+inline int row_vecs(const torch::Tensor& x, int64_t T, at::ScalarType dtype, int vec) {
+  TORCH_CHECK((x.dim() == 2 || x.dim() == 3) && x.size(0) == T && x.scalar_type() == dtype,
+              "q/k: 仅支持 [T, H*64] 或 [T, H, 64]");
+  TORCH_CHECK(x.stride(-1) == 1, "q/k: 最后一维必须连续");
+  TORCH_CHECK(x.dim() == 2 ? x.size(1) % ROPE_DIM == 0 : x.size(2) == ROPE_DIM,
+              "q/k: head_dim=64");
+  TORCH_CHECK(x.stride(0) % vec == 0 && head_stride(x) % vec == 0 &&
+              reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 16 == 0,
+              "q/k: 16B 对齐");
+  return static_cast<int>(x.numel() / T / vec);
+}
+
+template <typename T, typename P>
+void qk_rope_launch(torch::Tensor& q, const torch::Tensor* k, const torch::Tensor& freqs_cis,
+         const torch::Tensor& positions, bool inverse) {
+  constexpr int VEC = 16 / sizeof(T);
+  const int n = positions.numel();
+  const int qv = row_vecs(q, n, q.scalar_type(), VEC);
+  const int kv = k ? row_vecs(*k, n, q.scalar_type(), VEC) : 0;
+
+  int rt = 64;
+  while (rt < 512 && qv + kv > rt * 16) rt *= 2;
+
+  qk_rope_kernel<T, P><<<n, rt, 0, at::cuda::getCurrentCUDAStream()>>>(
+      q.data_ptr<T>(), q.stride(0), head_stride(q), qv,
+      k ? k->data_ptr<T>() : nullptr, k ? k->stride(0) : 0, k ? head_stride(*k) : 0, kv,
+      freqs_cis.data_ptr<float>(), freqs_cis.stride(0),
+      positions.data_ptr<P>(), inverse ? -1.f : 1.f);
+}
+
+void deepseek_qk_rope(
+    at::Tensor& q, 
+    std::optional<at::Tensor> k,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    bool inverse) {
+  if (positions.numel() == 0) return;
+  TORCH_CHECK(positions.is_contiguous());
+  TORCH_CHECK(freqs_cis.scalar_type() == at::kFloat && freqs_cis.dim() == 2 &&
+              freqs_cis.size(1) == ROPE_DIM && freqs_cis.stride(1) == 1 &&
+              freqs_cis.stride(0) % 4 == 0 &&
+              reinterpret_cast<std::uintptr_t>(freqs_cis.data_ptr()) % 16 == 0,
+              "freqs_cis: 需要 [P,64] fp32、16B 对齐");
+  const auto pt = positions.scalar_type();
+  TORCH_CHECK(pt == at::kLong || pt == at::kInt, "positions: 需要 int32/int64");
+  const bool p64 = pt == at::kLong;
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
+  const torch::Tensor* kp = k ? &*k : nullptr;
+  const auto dt = q.scalar_type();
+
+  if (dt == at::kBFloat16) {
+    if (p64) qk_rope_launch<at::BFloat16, int64_t>(q, kp, freqs_cis, positions, inverse);
+    else     qk_rope_launch<at::BFloat16, int32_t>(q, kp, freqs_cis, positions, inverse);
+  } else if (dt == at::kHalf) {
+    if (p64) qk_rope_launch<at::Half, int64_t>(q, kp, freqs_cis, positions, inverse);
+    else     qk_rope_launch<at::Half, int32_t>(q, kp, freqs_cis, positions, inverse);
+  } else if (dt == at::kFloat) {
+    if (p64) qk_rope_launch<float, int64_t>(q, kp, freqs_cis, positions, inverse);
+    else     qk_rope_launch<float, int32_t>(q, kp, freqs_cis, positions, inverse);
+  } else {
+    TORCH_CHECK(false, "qk_rope: 仅支持 bf16/fp16/fp32");
+  }
 }

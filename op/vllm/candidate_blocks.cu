@@ -1,10 +1,19 @@
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <tuple>
+#include <array>
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include "torch_utils.h"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 constexpr int THREADS = 256;
@@ -458,20 +467,20 @@ __global__ void fill_neg_inf_vec4_kernel(float* logits, int width) {
     reinterpret_cast<float4*>(logits + int64_t(row) * width)[v] = negative;
 }
 
-void check_common(const torch::Tensor& logits, const c10::optional<torch::Tensor>& starts,
-                  const torch::Tensor& ends, int64_t block_size, int64_t row_repeat) {
-  TORCH_CHECK(logits.is_cuda() && logits.dim() == 2 && logits.scalar_type() == at::kFloat,
+void check_common(const torch::stable::Tensor& logits, const std::optional<torch::stable::Tensor>& starts,
+                  const torch::stable::Tensor& ends, int64_t block_size, int64_t row_repeat) {
+  STD_TORCH_CHECK(logits.is_cuda() && logits.dim() == 2 && logits.scalar_type() == torch::headeronly::ScalarType::Float,
               "logits must be a CUDA float32 matrix");
-  TORCH_CHECK(ends.is_cuda() && ends.scalar_type() == at::kInt && ends.dim() == 1,
+  STD_TORCH_CHECK(ends.is_cuda() && ends.scalar_type() == torch::headeronly::ScalarType::Int && ends.dim() == 1,
               "ends must be CUDA int32 vector");
-  TORCH_CHECK(ends.device() == logits.device(),
+  STD_TORCH_CHECK(ends.device() == logits.device(),
               "logits and ends must be on the same device");
-  TORCH_CHECK(block_size > 0 && row_repeat > 0,
+  STD_TORCH_CHECK(block_size > 0 && row_repeat > 0,
               "block_size and row_repeat must be positive");
-  TORCH_CHECK(ends.numel() >= (logits.size(0) + row_repeat - 1) / row_repeat,
+  STD_TORCH_CHECK(ends.numel() >= (logits.size(0) + row_repeat - 1) / row_repeat,
               "ends is too short");
-  if (starts) TORCH_CHECK(starts->is_cuda() && starts->device() == logits.device() &&
-                          starts->scalar_type() == at::kInt && starts->dim() == 1 &&
+  if (starts) STD_TORCH_CHECK(starts->is_cuda() && starts->device() == logits.device() &&
+                          starts->scalar_type() == torch::headeronly::ScalarType::Int && starts->dim() == 1 &&
                           starts->numel() >=
                               (logits.size(0) + row_repeat - 1) / row_repeat,
                           "starts must be a sufficiently long CUDA int32 vector on "
@@ -480,32 +489,32 @@ void check_common(const torch::Tensor& logits, const c10::optional<torch::Tensor
 
 void launch_check() {
   auto err = cudaGetLastError();
-  TORCH_CHECK(err == cudaSuccess, "candidate CUDA launch failed: ", cudaGetErrorString(err));
+  STD_TORCH_CHECK(err == cudaSuccess, "candidate CUDA launch failed: ", cudaGetErrorString(err));
 }
 
-void launch_block_scores(const torch::Tensor& logits,
-                         const c10::optional<torch::Tensor>& starts,
-                         const torch::Tensor& ends, torch::Tensor& scores,
+void launch_block_scores(const torch::stable::Tensor& logits,
+                         const std::optional<torch::stable::Tensor>& starts,
+                         const torch::stable::Tensor& ends, torch::stable::Tensor& scores,
                          int block_size, int row_repeat, cudaStream_t stream) {
   int rows = logits.size(0), width = logits.size(1), nblocks = scores.size(1);
   if (!starts && block_size == 8 && width % 8 == 0 && logits.stride(1) == 1 &&
       logits.stride(0) == width) {
     block_scores_vec4_kernel<<<dim3((nblocks + SCORE_THREADS - 1) / SCORE_THREADS, rows),
                                SCORE_THREADS, 0, stream>>>(
-        logits.data_ptr<float>(), ends.data_ptr<int>(), scores.data_ptr<float>(),
+        logits.mutable_data_ptr<float>(), ends.mutable_data_ptr<int>(), scores.mutable_data_ptr<float>(),
         ends.stride(0), width, nblocks, row_repeat);
   } else if (!starts && block_size % 4 == 0 && width % 4 == 0 &&
              logits.stride(1) == 1 && logits.stride(0) == width) {
     block_scores_aligned_vec4_kernel
         <<<dim3((nblocks + SCORE_THREADS - 1) / SCORE_THREADS, rows),
             SCORE_THREADS, 0, stream>>>(
-            logits.data_ptr<float>(), ends.data_ptr<int>(), scores.data_ptr<float>(),
+            logits.mutable_data_ptr<float>(), ends.mutable_data_ptr<int>(), scores.mutable_data_ptr<float>(),
             ends.stride(0), width, nblocks, block_size, row_repeat);
   } else {
     block_scores_kernel<<<dim3((nblocks + THREADS - 1) / THREADS, rows),
                           THREADS, 0, stream>>>(
-        logits.data_ptr<float>(), starts ? starts->data_ptr<int>() : nullptr,
-        ends.data_ptr<int>(), scores.data_ptr<float>(), logits.stride(0),
+        logits.mutable_data_ptr<float>(), starts ? starts->mutable_data_ptr<int>() : nullptr,
+        ends.mutable_data_ptr<int>(), scores.mutable_data_ptr<float>(), logits.stride(0),
         logits.stride(1), starts ? starts->stride(0) : 0, ends.stride(0),
         width, nblocks, block_size, row_repeat);
   }
@@ -513,28 +522,30 @@ void launch_block_scores(const torch::Tensor& logits,
 }
 }  // namespace
 
-void select_candidate_blocks(torch::Tensor logits, c10::optional<torch::Tensor> starts,
-                             torch::Tensor ends, int64_t topk_blocks,
-                             int64_t block_size, torch::Tensor out,
+void select_candidate_blocks(torch::stable::Tensor logits, std::optional<torch::stable::Tensor> starts,
+                             torch::stable::Tensor ends, int64_t topk_blocks,
+                             int64_t block_size, torch::stable::Tensor out,
                              int64_t row_repeat) {
+  DEBUG_TRACE_PARAMS(logits, starts, ends, topk_blocks, block_size, out, row_repeat);
+  DEBUG_DUMP_PARAMS(logits, starts, ends, topk_blocks, block_size, out, row_repeat);
   check_common(logits, starts, ends, block_size, row_repeat);
-  const at::cuda::CUDAGuard device_guard(logits.device());
+  const torch::stable::accelerator::DeviceGuard device_guard(logits.get_device_index());
   int rows = logits.size(0), width = logits.size(1);
-  TORCH_CHECK(topk_blocks >= 0 && out.is_cuda() && out.scalar_type() == at::kInt &&
+  STD_TORCH_CHECK(topk_blocks >= 0 && out.is_cuda() && out.scalar_type() == torch::headeronly::ScalarType::Int &&
               out.device() == logits.device() && out.dim() == 2 &&
               out.size(0) == rows && out.size(1) == topk_blocks,
               "out must be int32 [rows, topk_blocks]");
   if (!rows || !topk_blocks) return;
-  if (!width) { out.fill_(-1); return; }
+  if (!width) { torch::stable::fill_(out, -1); return; }
   int nblocks = (width + block_size - 1) / block_size;
-  auto scores = torch::empty({rows, nblocks}, logits.options());
-  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto scores = torch::stable::new_empty(logits, {rows, nblocks});
+  auto stream = ::get_current_cuda_stream();
   launch_block_scores(logits, starts, ends, scores, block_size, row_repeat, stream);
 
   if (topk_blocks >= nblocks) {
     store_all_candidates_kernel
         <<<dim3((topk_blocks + THREADS - 1) / THREADS, rows), THREADS, 0, stream>>>(
-            scores.data_ptr<float>(), out.data_ptr<int>(), out.stride(0),
+            scores.mutable_data_ptr<float>(), out.mutable_data_ptr<int>(), out.stride(0),
             out.stride(1), nblocks, topk_blocks);
     launch_check();
     return;
@@ -549,33 +560,48 @@ void select_candidate_blocks(torch::Tensor logits, c10::optional<torch::Tensor> 
       (nblocks <= 262144 && rows >= 32);
   if (use_unordered_radix) {
     select_topk_unordered_radix_kernel<<<rows, TOPK_THREADS, 0, stream>>>(
-        scores.data_ptr<float>(), out.data_ptr<int>(), out.stride(0),
+        scores.mutable_data_ptr<float>(), out.mutable_data_ptr<int>(), out.stride(0),
         out.stride(1), nblocks, topk_blocks);
     launch_check();
     return;
   }
 
-  auto top = scores.topk(std::min<int64_t>(topk_blocks, nblocks), -1, true, true);
+  // Call the same aten::topk op through the stable dispatcher ABI.
+  auto top = [&] {
+    std::array<StableIValue, 5> stack{
+        torch::stable::detail::from(scores),
+        torch::stable::detail::from(std::min<int64_t>(topk_blocks, nblocks)),
+        torch::stable::detail::from(int64_t{-1}),
+        torch::stable::detail::from(true),
+        torch::stable::detail::from(true)};
+    TORCH_ERROR_CODE_CHECK(torch_call_dispatcher(
+        "aten::topk", "", stack.data(), TORCH_ABI_VERSION));
+    return std::make_tuple(
+        torch::stable::detail::to<torch::stable::Tensor>(stack[0]),
+        torch::stable::detail::to<torch::stable::Tensor>(stack[1]));
+  }();
   auto values = std::get<0>(top), indices = std::get<1>(top);
   int k = values.size(1);
   store_candidates_kernel<<<dim3((topk_blocks + THREADS - 1) / THREADS, rows), THREADS, 0, stream>>>(
-      values.data_ptr<float>(), indices.data_ptr<int64_t>(), out.data_ptr<int>(),
+      values.mutable_data_ptr<float>(), indices.mutable_data_ptr<int64_t>(), out.mutable_data_ptr<int>(),
       out.stride(0), out.stride(1), k, topk_blocks);
   launch_check();
 }
 
-static void apply_candidate_mask_fill_scatter(torch::Tensor logits,
-                                              torch::Tensor ends,
-                                              torch::Tensor candidates,
+static void apply_candidate_mask_fill_scatter(torch::stable::Tensor logits,
+                                              torch::stable::Tensor ends,
+                                              torch::stable::Tensor candidates,
                                               int64_t row_repeat);
 
-void apply_candidate_mask(torch::Tensor logits, c10::optional<torch::Tensor> starts,
-                          torch::Tensor ends, torch::Tensor candidates,
+void apply_candidate_mask(torch::stable::Tensor logits, std::optional<torch::stable::Tensor> starts,
+                          torch::stable::Tensor ends, torch::stable::Tensor candidates,
                           int64_t block_size, int64_t row_repeat) {
+  DEBUG_TRACE_PARAMS(logits, starts, ends, candidates, block_size, row_repeat);
+  DEBUG_DUMP_PARAMS(logits, starts, ends, candidates, block_size, row_repeat);
   check_common(logits, starts, ends, block_size, row_repeat);
-  const at::cuda::CUDAGuard device_guard(logits.device());
+  const torch::stable::accelerator::DeviceGuard device_guard(logits.get_device_index());
   int rows = logits.size(0), width = logits.size(1);
-  TORCH_CHECK(candidates.is_cuda() && candidates.scalar_type() == at::kInt &&
+  STD_TORCH_CHECK(candidates.is_cuda() && candidates.scalar_type() == torch::headeronly::ScalarType::Int &&
               candidates.device() == logits.device() && candidates.dim() == 2 &&
               candidates.size(0) == rows,
               "candidates must be int32 [rows, k]");
@@ -590,7 +616,7 @@ void apply_candidate_mask(torch::Tensor logits, c10::optional<torch::Tensor> sta
   int nblocks = (width + block_size - 1) / block_size;
   int k = candidates.size(1);
   int nwords = (nblocks + 1 + 31) / 32;
-  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto stream = ::get_current_cuda_stream();
   bool contiguous = logits.stride(1) == 1 && logits.stride(0) == width;
   bool specialized_bitmap =
       !starts && block_size == 8 && width % 4 == 0 && contiguous;
@@ -603,29 +629,29 @@ void apply_candidate_mask(torch::Tensor logits, c10::optional<torch::Tensor> sta
     mask_candidates_fused_vec4_kernel<TILE_VECTORS>
         <<<dim3((vectors + TILE_VECTORS - 1) / TILE_VECTORS, rows), THREADS,
             nwords * sizeof(uint32_t), stream>>>(
-            logits.data_ptr<float>(), ends.data_ptr<int>(), candidates.data_ptr<int>(),
+            logits.mutable_data_ptr<float>(), ends.mutable_data_ptr<int>(), candidates.mutable_data_ptr<int>(),
             ends.stride(0), candidates.stride(0), candidates.stride(1),
             width, nblocks, nwords, k, row_repeat);
     launch_check();
     return;
   }
 
-  torch::Tensor bitmap;
+  torch::stable::Tensor bitmap;
   if (bitmap_fits_in_shared) {
-    bitmap = torch::empty({rows, nwords}, logits.options().dtype(at::kInt));
+    bitmap = torch::stable::new_empty(logits, {rows, nwords}, torch::headeronly::ScalarType::Int);
     candidate_bitmap_kernel<<<rows, THREADS, nwords * sizeof(uint32_t), stream>>>(
-        candidates.data_ptr<int>(), starts ? starts->data_ptr<int>() : nullptr,
-        reinterpret_cast<uint32_t*>(bitmap.data_ptr<int>()), candidates.stride(0),
+        candidates.mutable_data_ptr<int>(), starts ? starts->mutable_data_ptr<int>() : nullptr,
+        reinterpret_cast<uint32_t*>(bitmap.mutable_data_ptr<int>()), candidates.stride(0),
         candidates.stride(1), starts ? starts->stride(0) : 0, width, nblocks,
         block_size, k, nwords, row_repeat);
     launch_check();
   } else {
-    bitmap = torch::zeros({rows, nwords}, logits.options().dtype(at::kInt));
+    bitmap = torch::stable::new_zeros(logits, {rows, nwords}, torch::headeronly::ScalarType::Int);
     if (k) {
       candidate_bitmap_scatter_kernel
           <<<dim3((k + THREADS - 1) / THREADS, rows), THREADS, 0, stream>>>(
-              candidates.data_ptr<int>(), starts ? starts->data_ptr<int>() : nullptr,
-              reinterpret_cast<uint32_t*>(bitmap.data_ptr<int>()),
+              candidates.mutable_data_ptr<int>(), starts ? starts->mutable_data_ptr<int>() : nullptr,
+              reinterpret_cast<uint32_t*>(bitmap.mutable_data_ptr<int>()),
               candidates.stride(0), candidates.stride(1),
               starts ? starts->stride(0) : 0, width, nblocks, block_size, k,
               nwords, row_repeat);
@@ -635,14 +661,14 @@ void apply_candidate_mask(torch::Tensor logits, c10::optional<torch::Tensor> sta
 
   constexpr int MASK_GROUP = 2;
   const uint32_t* bitmap_data =
-      reinterpret_cast<const uint32_t*>(bitmap.data_ptr<int>());
+      reinterpret_cast<const uint32_t*>(bitmap.mutable_data_ptr<int>());
   if (specialized_bitmap) {
     int vectors = width / 4;
     mask_candidates_bitmap_vec4_kernel<MASK_GROUP>
         <<<dim3((vectors + THREADS * MASK_GROUP - 1) /
                      (THREADS * MASK_GROUP),
                  rows),
-            THREADS, 0, stream>>>(logits.data_ptr<float>(), ends.data_ptr<int>(),
+            THREADS, 0, stream>>>(logits.mutable_data_ptr<float>(), ends.mutable_data_ptr<int>(),
                                   bitmap_data, ends.stride(0), width, nblocks,
                                   nwords, row_repeat);
   } else if (contiguous) {
@@ -653,42 +679,42 @@ void apply_candidate_mask(torch::Tensor logits, c10::optional<torch::Tensor> sta
     if (width % 4 == 0) {
       mask_candidates_bitmap_general_vec4_kernel<MASK_GROUP, false>
           <<<grid, THREADS, 0, stream>>>(
-              logits.data_ptr<float>(), starts ? starts->data_ptr<int>() : nullptr,
-              ends.data_ptr<int>(), bitmap_data,
+              logits.mutable_data_ptr<float>(), starts ? starts->mutable_data_ptr<int>() : nullptr,
+              ends.mutable_data_ptr<int>(), bitmap_data,
               starts ? starts->stride(0) : 0, ends.stride(0), width, nblocks,
               nwords, block_size, row_repeat);
     } else {
       mask_candidates_bitmap_general_vec4_kernel<MASK_GROUP, true>
           <<<grid, THREADS, 0, stream>>>(
-              logits.data_ptr<float>(), starts ? starts->data_ptr<int>() : nullptr,
-              ends.data_ptr<int>(), bitmap_data,
+              logits.mutable_data_ptr<float>(), starts ? starts->mutable_data_ptr<int>() : nullptr,
+              ends.mutable_data_ptr<int>(), bitmap_data,
               starts ? starts->stride(0) : 0, ends.stride(0), width, nblocks,
               nwords, block_size, row_repeat);
     }
   } else {
     mask_candidates_bitmap_kernel
         <<<dim3((width + THREADS - 1) / THREADS, rows), THREADS, 0, stream>>>(
-            logits.data_ptr<float>(), starts ? starts->data_ptr<int>() : nullptr,
-            ends.data_ptr<int>(), bitmap_data, logits.stride(0),
+            logits.mutable_data_ptr<float>(), starts ? starts->mutable_data_ptr<int>() : nullptr,
+            ends.mutable_data_ptr<int>(), bitmap_data, logits.stride(0),
             logits.stride(1), starts ? starts->stride(0) : 0, ends.stride(0),
             width, nblocks, nwords, block_size, row_repeat);
   }
   launch_check();
 }
 
-static void apply_candidate_mask_fill_scatter(torch::Tensor logits,
-                                              torch::Tensor ends,
-                                              torch::Tensor candidates,
+static void apply_candidate_mask_fill_scatter(torch::stable::Tensor logits,
+                                              torch::stable::Tensor ends,
+                                              torch::stable::Tensor candidates,
                                               int64_t row_repeat) {
   int rows = logits.size(0), width = logits.size(1);
   int k = candidates.size(1), nblocks = width / 8;
-  auto saved = torch::empty({rows, k, 8}, logits.options());
-  auto stream = at::cuda::getCurrentCUDAStream().stream();
+  auto saved = torch::stable::new_empty(logits, {rows, k, 8});
+  auto stream = ::get_current_cuda_stream();
   if (k) {
     candidate_values_kernel<false>
         <<<dim3((k + THREADS - 1) / THREADS, rows), THREADS, 0, stream>>>(
-            logits.data_ptr<float>(), ends.data_ptr<int>(), candidates.data_ptr<int>(),
-            saved.data_ptr<float>(), ends.stride(0), candidates.stride(0),
+            logits.mutable_data_ptr<float>(), ends.mutable_data_ptr<int>(), candidates.mutable_data_ptr<int>(),
+            saved.mutable_data_ptr<float>(), ends.stride(0), candidates.stride(0),
             candidates.stride(1), width, nblocks, k, row_repeat);
     launch_check();
   }
@@ -696,13 +722,13 @@ static void apply_candidate_mask_fill_scatter(torch::Tensor logits,
   constexpr int FILL_TILE_VECTORS = 4096;
   fill_neg_inf_vec4_kernel<FILL_TILE_VECTORS>
       <<<dim3((vectors + FILL_TILE_VECTORS - 1) / FILL_TILE_VECTORS, rows),
-          THREADS, 0, stream>>>(logits.data_ptr<float>(), width);
+          THREADS, 0, stream>>>(logits.mutable_data_ptr<float>(), width);
   launch_check();
   if (k) {
     candidate_values_kernel<true>
         <<<dim3((k + THREADS - 1) / THREADS, rows), THREADS, 0, stream>>>(
-            logits.data_ptr<float>(), ends.data_ptr<int>(), candidates.data_ptr<int>(),
-            saved.data_ptr<float>(), ends.stride(0), candidates.stride(0),
+            logits.mutable_data_ptr<float>(), ends.mutable_data_ptr<int>(), candidates.mutable_data_ptr<int>(),
+            saved.mutable_data_ptr<float>(), ends.stride(0), candidates.stride(0),
             candidates.stride(1), width, nblocks, k, row_repeat);
     launch_check();
   }

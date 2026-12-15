@@ -31,6 +31,7 @@ Run on a FREE GPU only (mx-smi): e.g. CUDA_VISIBLE_DEVICES=10,11.
 import os
 import time
 import torch
+import pytest
 import mcoplib.op as ops
 
 DEVICE = "cuda"
@@ -171,5 +172,15 @@ def main():
     print("ALL ACCURACY CHECKS PASSED")
 
 
+
+@pytest.mark.parametrize("dtype,qmax", [(torch.int8, 127), (FP8_DTYPE, 448)])
+def test_7168_optimized_path_honors_scale_ub_regression(dtype, qmax):
+    x = torch.full((3, 7168), 2.0, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.full((7168,), 2.0, dtype=torch.bfloat16, device=DEVICE)
+    upper = torch.full((1,), 1.0, dtype=torch.float32, device=DEVICE)
+    out = torch.empty_like(x, dtype=dtype); scales = torch.empty((3, 1), dtype=torch.float32, device=DEVICE)
+    ops.rms_norm_dynamic_per_token_quant_custom(out, x, weight, scales, EPS, upper, None)
+    torch.testing.assert_close(scales, torch.full_like(scales, 1.0 / qmax))
+    assert torch.all(out.float() == qmax)
 if __name__ == "__main__":
     main()

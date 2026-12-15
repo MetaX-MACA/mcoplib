@@ -1,0 +1,14 @@
+{
+    "device_id": 0,
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "num_tokens": [1, 128, 1024, 4096, 8192],
+    "num_q_heads": 16,
+    "kv_lora_rank": 512,
+    "rot_dim": 64,
+    "block_size": 64,
+    "num_blocks": 256,
+    "is_neox": true,
+    "kv_cache_dtype": "auto",
+    "dtype": ["bfloat16"],
+    "samples": 100
+}

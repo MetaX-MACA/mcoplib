@@ -1,0 +1,7 @@
+{
+    "device_id": 0,
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "ggml_types": [2, 3, 6, 7, 8, 10, 11, 12, 13, 14],
+    "dtype": ["float16"],
+    "samples": 100
+}

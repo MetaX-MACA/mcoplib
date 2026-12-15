@@ -171,6 +171,91 @@ class TestFusedSiluMulDqMaskFp8Quant:
             mask = torch.full((2,), 128, dtype=torch.int32, device=self.device)
             op.fused_silu_mul_dq_mask_fp8_quant(out, inp, mask)
             assert out.shape == torch.Size([2, 128, h // 2]), f"hidden_size={h} failed"
-        
+
+
+LOW = [torch.float16, torch.bfloat16]
+
+
+def packed_stride_bytes(hidden, dtype):
+    size = torch.empty((), dtype=dtype).element_size()
+    return ((hidden // 4 + 2 + 255) // 256) * 256 * size
+
+
+def alloc_out(hidden, rows, dtype):
+    elements = rows * packed_stride_bytes(hidden, dtype) // torch.empty((), dtype=dtype).element_size()
+    storage = torch.empty(elements + 64, dtype=dtype, device="cuda")
+    storage.view(torch.uint8).fill_(0x55)
+    out = storage[: rows * (hidden // 2)].view(1, rows, hidden // 2)
+    return storage, out
+
+
+@pytest.mark.parametrize("dtype", LOW)
+def test_regression_zero_active_row_stays_finite(dtype):
+    hidden = 1024
+    zeros_row = torch.zeros(hidden, dtype=dtype, device="cuda")
+    mixed_row = torch.linspace(-4, 4, hidden, dtype=torch.float32).to(dtype).cuda()
+    inp = torch.cat([zeros_row, mixed_row]).reshape(1, 2, hidden)
+    mask = torch.tensor([2], dtype=torch.int32, device="cuda")
+
+    storage, out = alloc_out(hidden, 2, dtype)
+    op.fused_silu_mul_dq_mask_fp8_quant(out, inp, mask)
+
+    raw = out.detach().cpu().contiguous().view(torch.uint8).flatten()
+    step, width = packed_stride_bytes(hidden, dtype), hidden // 2
+    for row in range(2):
+        start = row * step
+        q = raw[start:start + width].view(torch.float8_e4m3fn).float()
+        scale = float(raw[start + width:start + width + 4].view(torch.float32)[0])
+        assert torch.isfinite(q).all(), f"row {row}: non-finite FP8 data"
+        assert torch.isfinite(torch.tensor(scale)) and scale > 0, f"row {row}: bad scale {scale}"
+        if row == 0:
+            assert float((q * scale).abs().max()) == 0.0, "zero row must reconstruct exact 0"
+
+    torch.testing.assert_close(inp, torch.cat([zeros_row, mixed_row]).reshape(1, 2, hidden),
+                               rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", LOW)
+@pytest.mark.parametrize("hidden", [64, 128, 256])
+def test_regression_small_out_buffer_is_rejected(dtype, hidden):
+    inp = torch.linspace(-4, 4, hidden, dtype=torch.float32).to(dtype).cuda().reshape(1, 1, hidden)
+    mask = torch.tensor([1], dtype=torch.int32, device="cuda")
+    out = torch.empty(1, 1, hidden // 2, dtype=dtype, device="cuda")   # natural, too small
+
+    assert out.numel() * out.element_size() < packed_stride_bytes(hidden, dtype)
+    with pytest.raises(RuntimeError):
+        op.fused_silu_mul_dq_mask_fp8_quant(out, inp, mask)
+
+
+@pytest.mark.parametrize("dtype", LOW)
+@pytest.mark.parametrize("hidden", [1024, 1056])
+def test_regression_packing_does_not_touch_outside_rows(dtype, hidden):
+    rows = 2
+    inp = torch.linspace(-4, 4, rows * hidden, dtype=torch.float32).to(dtype).cuda().reshape(1, rows, hidden)
+    mask = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    storage, out = alloc_out(hidden, rows, dtype)
+
+    op.fused_silu_mul_dq_mask_fp8_quant(out, inp, mask)
+
+    used = rows * (hidden // 2) * torch.empty((), dtype=dtype).element_size()
+    assert (storage.view(torch.uint8)[used:] == 0x55).all(), "writes spilled past the logical output"
+
+
+@pytest.mark.parametrize("dtype", LOW)
+def test_regression_inputs_are_not_modified(dtype):
+    hidden, rows = 1024, 2
+    inp = torch.linspace(-4, 4, rows * hidden, dtype=torch.float32).to(dtype).cuda().reshape(1, rows, hidden)
+    inp_ref = inp.clone()
+    mask = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    mask_ref = mask.clone()
+
+    storage, out = alloc_out(hidden, rows, dtype)
+    op.fused_silu_mul_dq_mask_fp8_quant(out, inp, mask)
+
+    torch.testing.assert_close(inp, inp_ref, rtol=0, atol=0)
+    torch.testing.assert_close(mask, mask_ref, rtol=0, atol=0)
+
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])

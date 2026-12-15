@@ -494,6 +494,76 @@ __device__ void histogram_4096_topk(const float* __restrict__ scores,
                              smem);
     }
   }
+
+  // if (num_ties <= kWarpSize) {
+  //   // <=32 ties - Use warp ballot
+  //   // All-to-all comparison in one __ballot_sync. 32 ties x 32 warps = 1024
+  //   // comparisons in one instruction per warp. O(1) work.
+  //   const auto lane_id = tx % kWarpSize;
+  //   const auto warp_id = tx / kWarpSize;
+  //   if (lane_id >= num_ties || warp_id >= num_ties) return;
+  //   const uint32_t mask = (1ull << num_ties) - 1u;
+  //   const Tie invalid = Tie{0xFFFFFFFFu, __uint_as_float(0xFF800000u)};
+  //   const Tie tie = (lane_id < num_ties) ? smem->tie_buffer[lane_id] : invalid;
+  //   for (uint32_t target_id = warp_id; target_id < num_ties;
+  //        target_id += kNumWarps) {
+  //     const Tie target = smem->tie_buffer[target_id];
+  //     const bool pred = (lane_id < num_ties) && is_greater(tie, target);
+  //     const uint32_t rank = static_cast<uint32_t>(
+  //         __popcll(__ballot_sync(kFullWarpMask, pred)));
+  //     if (lane_id == 0 && rank < topk_remain) {
+  //       output[num_above + rank] = target.idx;
+  //     }
+  //   }
+
+  //   // const auto tie = smem->tie_buffer[lane_id];  // each lane holds one tie
+  //   // const auto target =
+  //   //     smem->tie_buffer[warp_id];  // each warp evaluates one candidate
+  //   // const bool pred =
+  //   //     is_greater(tie, target);  // compare all ties against target
+  //   // const auto rank = static_cast<uint32_t>(
+  //   //     __popc(__ballot_sync(mask, pred)));  // count how many are greater
+  //   // if (lane_id == 0 && rank < topk_remain) {
+  //   //   output[num_above + rank] = target.idx;  // place at correct position
+  //   // }
+  // } else if (num_ties <=
+  //            kWarpSize *
+  //                2) {  // TODO (roberto): try to refactor this with <=32 case
+  //   //  Same idea but each thread handles 2 tie elements
+  //   const auto lane_id = tx % kWarpSize;
+  //   const auto warp_id = tx / kWarpSize;
+  //   const auto lane1 = lane_id + kWarpSize;
+  //   const auto warp1 = warp_id + kWarpSize;
+  //   const auto invalid = Tie{0xFFFFFFFF, -__FLT_MAX__};
+  //   const auto tie0 = smem->tie_buffer[lane_id];
+  //   const auto tie1 = lane1 < num_ties ? smem->tie_buffer[lane1] : invalid;
+  //   if (warp_id < num_ties) {
+  //     const auto target = smem->tie_buffer[warp_id];
+  //     const auto r0 =
+  //         __popc(__ballot_sync(0xFFFFFFFF, is_greater(tie0, target)));
+  //     const auto r1 =
+  //         __popc(__ballot_sync(0xFFFFFFFF, is_greater(tie1, target)));
+  //     if (lane_id == 0 && r0 + r1 < topk_remain)
+  //       output[num_above + r0 + r1] = target.idx;
+  //   }
+  //   if (warp1 < num_ties) {
+  //     const auto target = smem->tie_buffer[warp1];
+  //     const auto r0 =
+  //         __popc(__ballot_sync(0xFFFFFFFF, is_greater(tie0, target)));
+  //     const auto r1 =
+  //         __popc(__ballot_sync(0xFFFFFFFF, is_greater(tie1, target)));
+  //     if (lane_id == 0 && r0 + r1 < topk_remain)
+  //       output[num_above + r0 + r1] = target.idx;
+  //   }
+  // } else {
+  //   // Large tie count: fall back to 4-round radix-256 sort
+  //   if constexpr (TopK <= kBlockSize) {
+  //     tie_handle<TopK>(smem->tie_buffer, num_ties, num_above, output, smem);
+  //   } else {
+  //     tie_handle_large<TopK>(smem->tie_buffer, num_ties, num_above, output,
+  //                            smem);
+  //   }
+  // }
 }
 
 template <uint32_t TopK, uint32_t HIST_BITS,

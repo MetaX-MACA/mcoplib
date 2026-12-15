@@ -3,8 +3,8 @@
 
 #pragma once
 
-#include <c10/util/BFloat16.h>
-#include <c10/util/Half.h>
+#include <torch/headeronly/util/BFloat16.h>
+#include <torch/headeronly/util/Half.h>
 #include <cassert>
 
 #include <cuda_bf16.h>
@@ -89,29 +89,29 @@ struct PackedTypeConverter<float2> {
 };
 
 template <>
-struct PackedTypeConverter<c10::Half> {
+struct PackedTypeConverter<torch::headeronly::Half> {
   using Type = half2;
 };
 
 template <>
-struct PackedTypeConverter<c10::BFloat16> {
+struct PackedTypeConverter<torch::headeronly::BFloat16> {
   using Type = __nv_bfloat162;
 };
 
 // CUDATypeConverter — map PyTorch scalar types to CUDA scalar
-//   c10::Half -> half,  c10::BFloat16 -> __nv_bfloat16
+//   torch::headeronly::Half -> half,  torch::headeronly::BFloat16 -> __nv_bfloat16
 template <typename T>
 struct CUDATypeConverter {
   using Type = T;
 };
 
 template <>
-struct CUDATypeConverter<c10::Half> {
+struct CUDATypeConverter<torch::headeronly::Half> {
   using Type = half;
 };
 
 template <>
-struct CUDATypeConverter<c10::BFloat16> {
+struct CUDATypeConverter<torch::headeronly::BFloat16> {
   using Type = __nv_bfloat16;
 };
 

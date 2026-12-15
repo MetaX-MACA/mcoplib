@@ -1,3 +1,10 @@
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
+#include "torch_utils.h"
 /*
  * Adapted from
  * https://github.com/sgl-project/sglang/blob/main/sgl-kernel/csrc/gemm/dsv3_fused_a_gemm.cu
@@ -19,23 +26,22 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
-#include <ATen/ATen.h>
-#include <ATen/cuda/CUDAContext.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
-
 #include "core/registration.h"
 
 #include <cstdlib>
 #include <mutex>
+#include <algorithm>
+#include <cstring>
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
 inline int getSMVersion() {
-  auto* props = at::cuda::getCurrentDeviceProperties();
+  auto* props = get_device_prop();
   return props->major * 10 + props->minor;
 }
 
@@ -491,6 +497,10 @@ struct MmaComputer {
   }
 
   __device__ void epi() {
+    epi(gemm_m);
+  }
+
+  __device__ void epi(int row_stride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("bar.sync %0, %1;" : : "r"(1), "r"(thread_cnt));
     // reorganize the acc_reg
@@ -548,13 +558,14 @@ struct MmaComputer {
             smem_c[smem_c_index_func(m_idx, n_idx) + 3 * cosize_smem_c];
       }
 
-  #pragma unroll
+#pragma unroll
       for (int reg_idx = 0; reg_idx < final_acc_reg_cnt; reg_idx++) {
         int linear_idx = reg_idx * 32 + lane_idx;
         int m_idx = linear_idx % tile_m;
         int n_idx = linear_idx / tile_m;
+
         if (m_idx < tile_m && n_idx < gemm_n) {
-          gmem_c[n_idx * gemm_m + m_idx] = acc_final[reg_idx];
+          gmem_c[n_idx * row_stride + m_idx] = acc_final[reg_idx];
         }
       }
     }
@@ -584,7 +595,8 @@ struct MmaComputer {
 template <int batch_size, int gemm_m, int gemm_k, int tile_m, int tile_n,
           int tile_k, int stage_cnt>
 __global__ __launch_bounds__(256, 1) void fused_a_gemm_kernel(
-    bf16_t* output, bf16_t const* mat_a, bf16_t const* mat_b, int gemm_n) {
+    bf16_t* output, bf16_t const* mat_a, bf16_t const* mat_b, int gemm_n,
+    int input_row_stride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   constexpr int load_thread_cnt = 128;
   constexpr int compute_thread_cnt = 128;
@@ -620,7 +632,7 @@ __global__ __launch_bounds__(256, 1) void fused_a_gemm_kernel(
   int cta_m_idx = tile_m * blockIdx.x;
   int cta_n_idx = tile_n * blockIdx.y;
   bf16_t const* gmem_a_local = mat_a + cta_m_idx * gemm_k;
-  bf16_t const* gmem_b_local = mat_b + cta_n_idx * gemm_k;
+  bf16_t const* gmem_b_local = mat_b + cta_n_idx * input_row_stride;
   bf16_t* gmem_c_local = output + cta_n_idx * gemm_m + cta_m_idx;
 
   int warp_idx = __shfl_sync(0xffffffff, threadIdx.x / 32, 0);
@@ -644,7 +656,7 @@ __global__ __launch_bounds__(256, 1) void fused_a_gemm_kernel(
     GmemLoaderB<gemm_k, tile_n, tile_k, stage_cnt> b_loader(
         gmem_b_local, smem_b, smem_barrier, gemm_n);
     b_loader.prepare();
-    b_loader.issue_mainloop();
+    b_loader.issue_mainloop(input_row_stride);
   } else {
     MmaComputer<gemm_m, gemm_k, tile_m, tile_n, tile_k, stage_cnt> mma_computer(
         gmem_c_local, smem_a, smem_b, smem_barrier, warp_idx, gemm_n);
@@ -656,32 +668,57 @@ __global__ __launch_bounds__(256, 1) void fused_a_gemm_kernel(
 #endif
 }
 
-template <typename T, int kHdIn, int kHdOut, int kTileN, int kTileK = 256,
-          int kTileM = 16>
-void invokeFusedAGemm(T* output, T const* mat_a, T const* mat_b, int num_tokens,
-                      cudaStream_t const stream, bool enable_pdl) {
-  constexpr int gemm_m = kHdOut;
-  int const gemm_n = num_tokens;
-  constexpr int gemm_k = kHdIn;
-  constexpr int batch_size = 1;
-  std::swap(mat_a, mat_b);
-  constexpr int tile_m = kTileM;
-  constexpr int tile_n = kTileN;
-  constexpr int tile_k = kTileK;
-  constexpr int max_stage_cnt =
-      1024 * 192 / ((tile_m + tile_n) * tile_k * sizeof(bf16_t));
-  constexpr int k_iter_cnt = gemm_k / tile_k;
-  constexpr int stage_cnt =
-      k_iter_cnt > max_stage_cnt ? max_stage_cnt : k_iter_cnt;
-  int cta_m_cnt = gemm_m / tile_m;
-  int cta_n_cnt = (gemm_n + tile_n - 1) / tile_n;
-  constexpr int barrier_bytes = (stage_cnt * 16 + 1023) / 1024 * 1024;
+inline int get_fused_a_gemm_smem_budget_bytes() {
+  static const int budget_bytes = [] {
+    int device = 0;
+    if (::cudaGetDevice(&device) != cudaSuccess) {
+      return 0;
+    }
+
+    int max_smem_bytes = 0;
+    cudaError_t err = cudaDeviceGetAttribute(
+        &max_smem_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+
+    if (err != cudaSuccess || max_smem_bytes <= 0) {
+      return 0;
+    }
+
+    cudaDeviceProp prop{};
+    err = cudaGetDeviceProperties(&prop, device);
+    if (err != cudaSuccess) {
+      return static_cast<int>(max_smem_bytes * 0.8);
+    }
+
+    int result_bytes = 0;
+
+    if (strstr(prop.name, "MetaX C500") != nullptr) {
+      result_bytes = std::min(max_smem_bytes, 52 * 1024);
+    } else if (strstr(prop.name, "MetaX C600") != nullptr) {
+      result_bytes = std::min(max_smem_bytes, 102 * 1024);
+    } else {
+      result_bytes = static_cast<int>(max_smem_bytes * 0.8);
+    }
+
+    return result_bytes;
+  }();
+
+  return budget_bytes;
+}
+
+template <int batch_size, int gemm_m, int gemm_k, int tile_m, int tile_n,
+          int tile_k, int stage_cnt, typename T>
+void launchFusedAGemmKernel(T* output, T const* mat_a, T const* mat_b,
+                            int gemm_n, int input_row_stride,
+                            cudaStream_t stream, dim3 grid) {
+  constexpr int barrier_bytes =
+      (stage_cnt * 16 + 1023) / 1024 * 1024;
   constexpr int smem_bytes =
-      ((tile_m * 2 + tile_n * 2) * tile_k * stage_cnt + barrier_bytes + 1023) /
+      ((tile_m * 2 + tile_n * 2) * tile_k * stage_cnt +
+       barrier_bytes + 1023) /
       1024 * 1024;
 
-  dim3 grid(cta_m_cnt, cta_n_cnt, 1);
   dim3 block_size(256);
+
   cudaLaunchConfig_t config{};
   config.gridDim = grid;
   config.blockDim = block_size;
@@ -689,83 +726,179 @@ void invokeFusedAGemm(T* output, T const* mat_a, T const* mat_b, int num_tokens,
   config.stream = stream;
   config.numAttrs = 0;
   config.attrs = nullptr;
-  if (smem_bytes >= (48 * 1024)) {
-    cudaFuncSetAttribute(fused_a_gemm_kernel<batch_size, gemm_m, gemm_k, tile_m,
-                                             tile_n, tile_k, stage_cnt>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smem_bytes);
+
+  if (smem_bytes >= 48 * 1024) {
+    cudaError_t err = cudaFuncSetAttribute(
+        fused_a_gemm_kernel<batch_size, gemm_m, gemm_k, tile_m, tile_n,
+                            tile_k, stage_cnt>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    STD_TORCH_CHECK(err == cudaSuccess,
+                "cudaFuncSetAttribute failed: ", cudaGetErrorString(err),
+                ", requested shared memory: ", smem_bytes);
   }
-  cudaLaunchKernelEx(&config,
-                     fused_a_gemm_kernel<batch_size, gemm_m, gemm_k, tile_m,
-                                         tile_n, tile_k, stage_cnt>,
-                     output, mat_a, mat_b, gemm_n);
+
+  cudaLaunchKernelEx(
+      &config,
+      fused_a_gemm_kernel<batch_size, gemm_m, gemm_k, tile_m, tile_n, tile_k,
+                          stage_cnt>,
+      output, mat_a, mat_b, gemm_n, input_row_stride);
+}
+
+template <typename T, int kHdIn, int kHdOut, int kTileN, int kTileK = 256,
+          int kTileM = 16>
+void invokeFusedAGemm(T* output, T const* mat_a, T const* mat_b, int num_tokens,
+                      int input_row_stride, cudaStream_t const stream,
+                      bool enable_pdl) {
+  constexpr int gemm_m = kHdOut;
+  int const gemm_n = num_tokens;
+  constexpr int gemm_k = kHdIn;
+  constexpr int batch_size = 1;
+
+  std::swap(mat_a, mat_b);
+
+  constexpr int tile_m = kTileM;
+  constexpr int tile_n = kTileN;
+  constexpr int tile_k = kTileK;
+
+  int const smem_budget_bytes = get_fused_a_gemm_smem_budget_bytes();
+  STD_TORCH_CHECK(smem_budget_bytes > 1024,
+              "Invalid shared memory budget: ", smem_budget_bytes);
+
+  constexpr int smem_bytes_per_stage =
+      (tile_m + tile_n) * tile_k * sizeof(bf16_t);
+  constexpr int barrier_reserve_bytes = 1024;
+
+  int const max_stage_cnt =
+      (smem_budget_bytes - barrier_reserve_bytes) / smem_bytes_per_stage;
+  constexpr int k_iter_cnt = gemm_k / tile_k;
+  int const selected_stage_cnt = std::min(k_iter_cnt, max_stage_cnt);
+
+  STD_TORCH_CHECK(selected_stage_cnt > 0,
+              "No valid stage fits in shared memory");
+
+  int const cta_m_cnt = gemm_m / tile_m;
+  int const cta_n_cnt = (gemm_n + tile_n - 1) / tile_n;
+  dim3 grid(cta_m_cnt, cta_n_cnt, 1);
+
+#define LAUNCH_FUSED_A_GEMM_STAGE(STAGE)                                      \
+  launchFusedAGemmKernel<batch_size, gemm_m, gemm_k, tile_m, tile_n, tile_k, \
+                         STAGE>(output, mat_a, mat_b, gemm_n,                \
+                                input_row_stride, stream, grid)
+
+  switch (selected_stage_cnt) {
+    case 1:
+      LAUNCH_FUSED_A_GEMM_STAGE(1);
+      break;
+    case 2:
+      LAUNCH_FUSED_A_GEMM_STAGE(2);
+      break;
+    case 3:
+      LAUNCH_FUSED_A_GEMM_STAGE(3);
+      break;
+    case 4:
+      LAUNCH_FUSED_A_GEMM_STAGE(4);
+      break;
+    case 5:
+      LAUNCH_FUSED_A_GEMM_STAGE(5);
+      break;
+    case 6:
+      LAUNCH_FUSED_A_GEMM_STAGE(6);
+      break;
+    case 7:
+      LAUNCH_FUSED_A_GEMM_STAGE(7);
+      break;
+    case 8:
+      LAUNCH_FUSED_A_GEMM_STAGE(8);
+      break;
+    case 9:
+      LAUNCH_FUSED_A_GEMM_STAGE(9);
+      break;
+    case 10:
+      LAUNCH_FUSED_A_GEMM_STAGE(10);
+      break;
+    case 11:
+      LAUNCH_FUSED_A_GEMM_STAGE(11);
+      break;
+    case 12:
+      LAUNCH_FUSED_A_GEMM_STAGE(12);
+      break;
+    default:
+      STD_TORCH_CHECK(false, "Unsupported stage_cnt: ", selected_stage_cnt);
+  }
+
+#undef LAUNCH_FUSED_A_GEMM_STAGE
 }
 
 template <typename T, int kHdIn, int kHdOut, int kTileK = 256, int kTileM = 16>
 void invokeFusedAGemmForTokens(T* output, T const* mat_a, T const* mat_b,
-                               int num_tokens, cudaStream_t const stream,
-                               bool enable_pdl) {
+                               int num_tokens, int input_row_stride,
+                               cudaStream_t const stream, bool enable_pdl) {
   if (num_tokens <= 8) {
     invokeFusedAGemm<T, kHdIn, kHdOut, 8, kTileK, kTileM>(
-        output, mat_a, mat_b, num_tokens, stream, enable_pdl);
+        output, mat_a, mat_b, num_tokens, input_row_stride, stream, enable_pdl);
   } else {
     invokeFusedAGemm<T, kHdIn, kHdOut, 16, kTileK, kTileM>(
-        output, mat_a, mat_b, num_tokens, stream, enable_pdl);
+        output, mat_a, mat_b, num_tokens, input_row_stride, stream, enable_pdl);
   }
 }
 
-void dsv3_fused_a_gemm(torch::Tensor& output, torch::Tensor const& mat_a,
-                       torch::Tensor const& mat_b, bool enable_pdl) {
-  TORCH_CHECK(mat_a.dim() == 2 && mat_b.dim() == 2 && output.dim() == 2);
+void dsv3_fused_a_gemm(torch::stable::Tensor& output, torch::stable::Tensor const& mat_a,
+                       torch::stable::Tensor const& mat_b, bool enable_pdl) {
+  DEBUG_TRACE_PARAMS(output, mat_a, mat_b, enable_pdl);
+  DEBUG_DUMP_PARAMS(output, mat_a, mat_b, enable_pdl);
+  STD_TORCH_CHECK(mat_a.dim() == 2 && mat_b.dim() == 2 && output.dim() == 2);
   int const num_tokens = mat_a.size(0);
   int const hd_in = mat_a.size(1);
   int const hd_out = mat_b.size(1);
 
-  TORCH_CHECK(num_tokens >= 1 && num_tokens <= 16,
+  STD_TORCH_CHECK(num_tokens >= 1 && num_tokens <= 16,
               "required 1 <= mat_a.shape[0] <= 16")
-  TORCH_CHECK(output.size(0) == num_tokens,
+  STD_TORCH_CHECK(output.size(0) == num_tokens,
               "required output.shape[0] == mat_a.shape[0]")
-  TORCH_CHECK(output.size(1) == hd_out,
+  STD_TORCH_CHECK(output.size(1) == hd_out,
               "required output.shape[1] == mat_b.shape[1]")
-  TORCH_CHECK(mat_b.size(0) == hd_in,
+  STD_TORCH_CHECK(mat_b.size(0) == hd_in,
               "required mat_b.shape[0] == mat_a.shape[1]");
 
-  TORCH_CHECK(mat_a.device() == mat_b.device() &&
+  STD_TORCH_CHECK(mat_a.device() == mat_b.device() &&
                       mat_a.device() == output.device(),
                   "mat_a, mat_b, and output must be on the same device");
 
   // The kernels index global memory with raw pointers and packed strides, so
   // reject any padded or transposed view rather than reading out of bounds.
-  TORCH_CHECK(mat_a.stride(0) == hd_in && mat_a.stride(1) == 1,
-      "mat_a must be a packed row-major [num_tokens, hd_in] tensor");
-  TORCH_CHECK(output.stride(0) == hd_out && output.stride(1) == 1,
+  STD_TORCH_CHECK(
+      mat_a.stride(1) == 1 && (num_tokens == 1 || mat_a.stride(0) % 8 == 0),
+      "mat_a must have unit inner stride and 16-byte aligned rows");
+  STD_TORCH_CHECK(output.stride(0) == hd_out && output.stride(1) == 1,
       "output must be a packed row-major [num_tokens, hd_out] tensor");
-  TORCH_CHECK(mat_b.stride(0) == 1 && mat_b.stride(1) == hd_in,
+  STD_TORCH_CHECK(mat_b.stride(0) == 1 && mat_b.stride(1) == hd_in,
       "mat_b must be a packed column-major [hd_in, hd_out] tensor");
 
-  TORCH_CHECK(mat_a.scalar_type() == torch::kBFloat16 &&
-                  mat_b.scalar_type() == torch::kBFloat16,
+  STD_TORCH_CHECK(mat_a.scalar_type() == torch::headeronly::ScalarType::BFloat16 &&
+                  mat_b.scalar_type() == torch::headeronly::ScalarType::BFloat16,
               "Only BFloat16 input dtype is supported")
-  TORCH_CHECK(output.scalar_type() == torch::kBFloat16,
+  STD_TORCH_CHECK(output.scalar_type() == torch::headeronly::ScalarType::BFloat16,
               "Only BFloat16 output dtype is supported")
 
-  at::cuda::OptionalCUDAGuard const device_guard(mat_a.device());
+  torch::stable::accelerator::DeviceGuard const device_guard(mat_a.get_device_index());
 
-  // TORCH_CHECK(getSMVersion() >= 90, "required CUDA ARCH >= SM_90");
+  // STD_TORCH_CHECK(getSMVersion() >= 90, "required CUDA ARCH >= SM_90");
 
-  auto stream = at::cuda::getCurrentCUDAStream(mat_a.get_device());
+  auto stream = ::get_current_cuda_stream(mat_a.get_device_index());
   auto* output_ptr =
       reinterpret_cast<__nv_bfloat16*>(output.mutable_data_ptr());
   auto const* mat_a_ptr =
       reinterpret_cast<__nv_bfloat16 const*>(mat_a.data_ptr());
   auto const* mat_b_ptr =
       reinterpret_cast<__nv_bfloat16 const*>(mat_b.data_ptr());
+  int const input_row_stride = mat_a.stride(0);
 
-#define DISPATCH_DSV3_SHAPE(HD_IN, HD_OUT)                                 \
-  if (hd_in == HD_IN && hd_out == HD_OUT) {                                \
-    invokeFusedAGemmForTokens<__nv_bfloat16, HD_IN, HD_OUT>(               \
-        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, stream, enable_pdl); \
-    return;                                                                \
+#define DISPATCH_DSV3_SHAPE(HD_IN, HD_OUT)                              \
+  if (hd_in == HD_IN && hd_out == HD_OUT) {                             \
+    invokeFusedAGemmForTokens<__nv_bfloat16, HD_IN, HD_OUT>(            \
+        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, input_row_stride, \
+        stream, enable_pdl);                                            \
+    return;                                                             \
   }
 
   // Shapes the Kimi-K3 selector routes to dsv3_fused_a (see the dsv3 winners
@@ -785,7 +918,8 @@ void dsv3_fused_a_gemm(torch::Tensor& output, torch::Tensor const& mat_a,
 
   if (hd_in == 6144 && hd_out == 2624) {
     invokeFusedAGemmForTokens<__nv_bfloat16, 6144, 2624, 256, 32>(
-        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, stream, enable_pdl);
+        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, input_row_stride, stream,
+        enable_pdl);
     return;
   }
   DISPATCH_DSV3_SHAPE(2048, 2048)
@@ -811,37 +945,42 @@ void dsv3_fused_a_gemm(torch::Tensor& output, torch::Tensor const& mat_a,
 
   if (hd_in == 128 && hd_out == 1536) {
     invokeFusedAGemmForTokens<__nv_bfloat16, 128, 1536, 128>(
-        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, stream, enable_pdl);
+        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, input_row_stride, stream,
+        enable_pdl);
     return;
   }
   if (hd_in == 128 && hd_out == 3072) {
     invokeFusedAGemmForTokens<__nv_bfloat16, 128, 3072, 128>(
-        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, stream, enable_pdl);
+        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, input_row_stride, stream,
+        enable_pdl);
     return;
   }
   // TP16 KDA f_b_proj and shared_expert down_proj. Neither hd_in is a multiple
   // of 256, so both need the 128 tile_k.
   if (hd_in == 128 && hd_out == 768) {
     invokeFusedAGemmForTokens<__nv_bfloat16, 128, 768, 128>(
-        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, stream, enable_pdl);
+        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, input_row_stride, stream,
+        enable_pdl);
     return;
   }
   if (hd_in == 384 && hd_out == 7168) {
     invokeFusedAGemmForTokens<__nv_bfloat16, 384, 7168, 128>(
-        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, stream, enable_pdl);
+        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, input_row_stride, stream,
+        enable_pdl);
     return;
   }
 #ifdef VLLM_K3_BENCH_SHAPES
   if (hd_in == 4224 && hd_out == 7168) {
     invokeFusedAGemmForTokens<__nv_bfloat16, 4224, 7168, 128>(
-        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, stream, enable_pdl);
+        output_ptr, mat_a_ptr, mat_b_ptr, num_tokens, input_row_stride, stream,
+        enable_pdl);
     return;
   }
 #endif
 
-  TORCH_CHECK(false, "unsupported DSV3 fused-A GEMM shape");
+  STD_TORCH_CHECK(false, "unsupported DSV3 fused-A GEMM shape");
 }
 
-TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, m) {
-  m.impl("dsv3_fused_a_gemm", &dsv3_fused_a_gemm);
+STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, m) {
+  m.impl("dsv3_fused_a_gemm", TORCH_BOX(&dsv3_fused_a_gemm));
 }

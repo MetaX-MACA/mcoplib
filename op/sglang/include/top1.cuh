@@ -80,36 +80,12 @@ __device__ __forceinline__ void moe_topk_block(const scalar_t* w, const scalar_t
     //Doing top4, be attention to offset and mask
     for (int i = 0; i < 4; i++) {
         warp_top1<scalar_t, 4, 0x000000ff>(group_weight_for_sort, top4_group_weight[i], tid);
-        // int32_t temp_val = *(int32_t*)group_weight_for_sort;
-        // for (int offset = 4; offset > 0; offset /= 2) {
-        //     int32_t other_temp_val = __shfl_xor_sync(0x000000ff, temp_val, offset);
-        //     if (tid < 8) {
-        //         printf("Before exchange tid = %d, temp_val = [%d, %f] other_temp_val = [%d, %f]\n", tid, temp_val >> 16, __bfloat162float(get_weight<scalar_t>(temp_val)), other_temp_val >> 16, __bfloat162float(get_weight<scalar_t>(other_temp_val)));
-        //     }
-        //     if (get_weight<scalar_t>(other_temp_val) > get_weight<scalar_t>(temp_val)) {
-        //         temp_val = other_temp_val;
-        //     } else if (get_weight<scalar_t>(other_temp_val) == get_weight<scalar_t>(temp_val) && (other_temp_val >> 16) < (temp_val >> 16)) {
-        //         temp_val = other_temp_val;
-        //     }
-        //     if (tid < 8) {
-        //         printf("After exchange tid = %d, temp_val = [%d, %f] other_temp_val = [%d, %f]\n", tid, temp_val >> 16, __bfloat162float(get_weight<scalar_t>(temp_val)), other_temp_val >> 16, __bfloat162float(get_weight<scalar_t>(other_temp_val)));
-        //     }
-        // }
-        // *(int32_t*)top4_group_weight[i] = temp_val;
-        //if (tid < 4) {
-            // printf("II tid = %d, find top %d group idx %d, w %f\n", tid, i, *(int32_t*)top4_group_weight[i] >> 16, __bfloat162float(top4_group_weight[i][0]));
-        //}
         if (tid == *(int32_t*)top4_group_weight[i] >> 16) {
             // printf("tid = %d, find top %d group idx %d, w %f\n", tid, i, *(int32_t*)top4_group_weight[i] >> 16, __bfloat162float(top4_group_weight[i][0]));
             group_weight_for_sort[0] = __float2bfloat16(0.0f);
         }
     }
-    //if (tid == 0) {
-        // if (tid < 4)
-        //     printf("shlfed disabled group = %d, group_weight = %f\n", *(int32_t*)top4_group_weight[tid] >> 16, __bfloat162float(top4_group_weight[tid][0]));
-    //}
-    // broadcast disable flags
-    // ~ 60 cycles
+
     __shared__ bool shared_flags[8];
     if (tid < 8) {
         shared_flags[tid] = true;

@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "sparse_attention_generated.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -441,6 +443,8 @@ std::vector<at::Tensor> sparse_attention_fwd(
     double sm_scale,
     int64_t d_v,
     bool return_lse) {
+  DEBUG_TRACE_PARAMS(q, kv, indices, sm_scale, d_v, return_lse);
+  DEBUG_DUMP_PARAMS(q, kv, indices, sm_scale, d_v, return_lse);
   check_inputs(q, kv, indices, d_v);
   const c10::cuda::OptionalCUDAGuard device_guard(q.device());
   const cudaStream_t stream =

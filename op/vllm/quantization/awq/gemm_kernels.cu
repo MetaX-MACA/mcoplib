@@ -1,3 +1,12 @@
+#include <torch/csrc/stable/tensor.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/util/Half.h>
+#include <torch/headeronly/util/BFloat16.h>
+#include "torch_utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 // 2025 - Modified by MetaX Integrated Circuits (Shanghai) Co., Ltd. All Rights
 // Reserved.
 /*
@@ -9,8 +18,6 @@ Shang and Dang, Xingyu and Han, Song}, journal={arXiv}, year={2023}
 }
  */
 
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
 
 #include "dequantize.cuh"
 
@@ -192,16 +199,16 @@ bool launch_gemm_gptq(int m, int n, int k, int quant_group, const input_tp* dA,
                       const cudaStream_t stream, int chunks = 1) {
   using namespace hgemm_marlin_gptq;
   if (n % 16 != 0) {
-    TORCH_CHECK(false, "launch_gemm_awq: size_n must be divisible by 16, got n=", n);
+    STD_TORCH_CHECK(false, "launch_gemm_awq: size_n must be divisible by 16, got n=", n);
   }
   if (k % 32 != 0) {
-    TORCH_CHECK(false, "launch_gemm_awq: size_k must be divisible by 32, got k=", k);
+    STD_TORCH_CHECK(false, "launch_gemm_awq: size_k must be divisible by 32, got k=", k);
   }
   // const vllm::ScalarTypeId w_type_id = vllm::kU4B8.id();
   const int THREADS = 256;
   int BLOCKS_M = div_ceil(m, SLICE_M);
   if (BLOCKS_M >= MAX_BLOCKS_M && BLOCKS_M % MAX_BLOCKS_M != 0) {
-    TORCH_CHECK(false, "launch_gemm_awq: input m is invalid, m=", m,
+    STD_TORCH_CHECK(false, "launch_gemm_awq: input m is invalid, m=", m,
                 ", blocks_m=", BLOCKS_M, " (must be divisible by MAX_BLOCKS_M=", MAX_BLOCKS_M,
                 " when blocks_m >= MAX_BLOCKS_M)");
   }
@@ -267,7 +274,7 @@ bool launch_gemm_gptq(int m, int n, int k, int quant_group, const input_tp* dA,
   LAUNCH_AWQ_PRED(false, true)
   LAUNCH_AWQ_PRED(false, false)
   else {
-    TORCH_CHECK(false, "launch_gemm_awq: unsupported AWQ kernel configuration: "
+    STD_TORCH_CHECK(false, "launch_gemm_awq: unsupported AWQ kernel configuration: "
                 "BLOCKS_M=", BLOCKS_M, ", BLOCKS_N=", BLOCKS_N, ", BLOCKS_K=", BLOCKS_K,
                 ", THREADS=", THREADS, ", HAS_ACT_ORDER=", HAS_ACT_ORDER,
                 ", HAS_ZP=", HAS_ZP, ", quant_group=", quant_group,
@@ -291,7 +298,7 @@ bool launch_gemm(int quant_group, int m, int n, int k, const input_tp* dA,
   // printf("m=%d,n=%d,k=%d,lda=%d,ldb=%d,ldc=%d,total_m_blocks=%d,chunks=%d,rest_blocks_m=%d\n",
   //     m, n, k, lda, ldb, ldc, total_m_blocks, chunks, rest_blocks_m
   // );
-  // const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  // const cudaStream_t stream = ::get_current_cuda_stream();
   // const int quant_group = 128;
   bool ret = true;
   if (chunks > 0) {
@@ -317,12 +324,14 @@ bool launch_gemm(int quant_group, int m, int n, int k, const input_tp* dA,
 }  // namespace awq
 }  // namespace vllm
 
-torch::Tensor awq_to_gptq_4bit(torch::Tensor qweight) {
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(qweight));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+torch::stable::Tensor awq_to_gptq_4bit(torch::stable::Tensor qweight) {
+  DEBUG_TRACE_PARAMS(qweight);
+  DEBUG_DUMP_PARAMS(qweight);
+  const torch::stable::accelerator::DeviceGuard device_guard(qweight.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
   const uint32_t* qweight_ptr =
-      reinterpret_cast<const uint32_t*>(qweight.data_ptr<int>());
+      reinterpret_cast<const uint32_t*>(qweight.mutable_data_ptr<int>());
 
   int num_in_channels = qweight.size(0);
   int num_out_channels = qweight.size(1) * 8;
@@ -338,12 +347,9 @@ torch::Tensor awq_to_gptq_4bit(torch::Tensor qweight) {
   int tile_all_num = compact_n * compact_output_k;
   int grid_size = (tile_all_num + 255) / 256;
 
-  auto options =
-      torch::TensorOptions().dtype(qweight.dtype()).device(qweight.device());
-
-  torch::Tensor out =
-      torch::zeros({num_out_channels, compact_output_k}, options);
-  uint32_t* out_ptr = reinterpret_cast<uint32_t*>(out.data_ptr<int>());
+  torch::stable::Tensor out =
+      torch::stable::new_zeros(qweight, {num_out_channels, compact_output_k});
+  uint32_t* out_ptr = reinterpret_cast<uint32_t*>(out.mutable_data_ptr<int>());
 
   vllm::awq::awq_to_gptq_4bit<256><<<grid_size, block_size, 0, stream>>>(
       (uint32_t*)out_ptr, (const uint32_t*)qweight_ptr, num_in_channels,
@@ -352,48 +358,48 @@ torch::Tensor awq_to_gptq_4bit(torch::Tensor qweight) {
   return out;
 }
 
-torch::Tensor awq_dequantize(torch::Tensor _kernel,
-                             torch::Tensor _scaling_factors,
-                             torch::Tensor _zeros, int64_t split_k_iters,
+torch::stable::Tensor awq_dequantize(torch::stable::Tensor _kernel,
+                             torch::stable::Tensor _scaling_factors,
+                             torch::stable::Tensor _zeros, int64_t split_k_iters,
                              int64_t thx, int64_t thy) {
+  DEBUG_TRACE_PARAMS(_kernel, _scaling_factors, _zeros, split_k_iters, thx, thy);
+  DEBUG_DUMP_PARAMS(_kernel, _scaling_factors, _zeros, split_k_iters, thx, thy);
   int in_c = _kernel.size(0);
   int qout_c = _kernel.size(1);
   int out_c = qout_c * 8;
   int G = in_c / _scaling_factors.size(0);
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(_scaling_factors));
+  const torch::stable::accelerator::DeviceGuard device_guard(_scaling_factors.get_device_index());
 
-  auto options = torch::TensorOptions()
-                     .dtype(_scaling_factors.dtype())
-                     .device(_scaling_factors.device());
-  at::Tensor _de_kernel = torch::empty({in_c, out_c}, options);
+  torch::stable::Tensor _de_kernel =
+      torch::stable::new_empty(_scaling_factors, {in_c, out_c});
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  auto kernel = reinterpret_cast<int*>(_kernel.data_ptr<int>());
-  auto zeros = reinterpret_cast<int*>(_zeros.data_ptr<int>());
+  const cudaStream_t stream = ::get_current_cuda_stream();
+  auto kernel = reinterpret_cast<int*>(_kernel.mutable_data_ptr<int>());
+  auto zeros = reinterpret_cast<int*>(_zeros.mutable_data_ptr<int>());
   int blocksize = 512;
   int num_elems = in_c * qout_c;
   int gridsize = (num_elems + blocksize - 1) / blocksize;
-  if (_scaling_factors.dtype() == at::ScalarType::Half) {
-    auto de_kernel = reinterpret_cast<half*>(_de_kernel.data_ptr<at::Half>());
+  if (_scaling_factors.scalar_type() == torch::headeronly::ScalarType::Half) {
+    auto de_kernel = reinterpret_cast<half*>(_de_kernel.mutable_data_ptr<torch::headeronly::Half>());
     auto scaling_factors =
-        reinterpret_cast<half*>(_scaling_factors.data_ptr<at::Half>());
+        reinterpret_cast<half*>(_scaling_factors.mutable_data_ptr<torch::headeronly::Half>());
     vllm::awq::dequantize_weights_opt<__half>
         <<<gridsize, blocksize, 0, stream>>>(
             kernel, scaling_factors, zeros, de_kernel, G, qout_c, blocksize,
             num_elems, vllm::awq::DivModFast(qout_c));
-  } else if (_scaling_factors.dtype() == at::ScalarType::BFloat16) {
+  } else if (_scaling_factors.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
     auto de_kernel =
-        reinterpret_cast<maca_bfloat16*>(_de_kernel.data_ptr<at::BFloat16>());
+        reinterpret_cast<maca_bfloat16*>(_de_kernel.mutable_data_ptr<torch::headeronly::BFloat16>());
     auto scaling_factors = reinterpret_cast<maca_bfloat16*>(
-        _scaling_factors.data_ptr<at::BFloat16>());
+        _scaling_factors.mutable_data_ptr<torch::headeronly::BFloat16>());
     vllm::awq::dequantize_weights_opt<maca_bfloat16>
         <<<gridsize, blocksize, 0, stream>>>(
             kernel, scaling_factors, zeros, de_kernel, G, qout_c, blocksize,
             num_elems, vllm::awq::DivModFast(qout_c));
   } else {
-    TORCH_CHECK(false, "awq_dequantize: unsupported scaling_factors dtype, expected Half or BFloat16, got ",
-                _scaling_factors.dtype());
+    STD_TORCH_CHECK(false, "awq_dequantize: unsupported scaling_factors dtype, expected Half or BFloat16, got ",
+                _scaling_factors.scalar_type());
   }
   return _de_kernel;
 }
@@ -404,31 +410,30 @@ torch::Tensor awq_dequantize(torch::Tensor _kernel,
 // zeros: IC // G, OC // 8 [int32] -> cast to IC // G, OC [uint4b]
 // assume that batch_size < 16 for now
 
-torch::Tensor awq_gemm(torch::Tensor _in_feats, torch::Tensor _kernel,
-                       torch::Tensor _scaling_factors, torch::Tensor _zeros,
-                       int64_t split_k_iters, torch::Tensor _temp_space,
+torch::stable::Tensor awq_gemm(torch::stable::Tensor _in_feats, torch::stable::Tensor _kernel,
+                       torch::stable::Tensor _scaling_factors, torch::stable::Tensor _zeros,
+                       int64_t split_k_iters, torch::stable::Tensor _temp_space,
                        bool dtype_bf16) {
+  DEBUG_TRACE_PARAMS(_in_feats, _kernel, _scaling_factors, _zeros, split_k_iters, _temp_space, dtype_bf16);
+  DEBUG_DUMP_PARAMS(_in_feats, _kernel, _scaling_factors, _zeros, split_k_iters, _temp_space, dtype_bf16);
   int num_in_feats = _in_feats.size(0);
   int num_in_channels = _in_feats.size(1);
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(_in_feats));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(_in_feats.get_device_index());
+  const cudaStream_t stream = ::get_current_cuda_stream();
 
-  auto options = torch::TensorOptions()
-                     .dtype(_in_feats.dtype())
-                     .device(_in_feats.device());
 
   // int num_out_channels = _kernel.size(1) * 8;
   int num_out_channels = _kernel.size(0);
-  at::Tensor _out_feats =
-      torch::zeros({num_in_feats, num_out_channels}, options);
+  torch::stable::Tensor _out_feats =
+      torch::stable::new_zeros(_in_feats, {num_in_feats, num_out_channels});
 
-  // auto in_feats = reinterpret_cast<half*>(_in_feats.data_ptr<at::Half>());
-  auto kernel = reinterpret_cast<int*>(_kernel.data_ptr<int>());
-  // auto out_feats = reinterpret_cast<half*>(_out_feats.data_ptr<at::Half>());
+  // auto in_feats = reinterpret_cast<half*>(_in_feats.mutable_data_ptr<torch::headeronly::Half>());
+  auto kernel = reinterpret_cast<int*>(_kernel.mutable_data_ptr<int>());
+  // auto out_feats = reinterpret_cast<half*>(_out_feats.mutable_data_ptr<torch::headeronly::Half>());
   // auto scaling_factors =
-  //     reinterpret_cast<half*>(_scaling_factors.data_ptr<at::Half>());
-  auto zeros = reinterpret_cast<int*>(_zeros.data_ptr<int>());
-  auto temp_space = reinterpret_cast<float*>(_temp_space.data_ptr<float>());
+  //     reinterpret_cast<half*>(_scaling_factors.mutable_data_ptr<torch::headeronly::Half>());
+  auto zeros = reinterpret_cast<int*>(_zeros.mutable_data_ptr<int>());
+  auto temp_space = reinterpret_cast<float*>(_temp_space.mutable_data_ptr<float>());
   int group_size = num_in_channels / _scaling_factors.size(0);
 
   int lda = num_in_channels;
@@ -444,10 +449,10 @@ torch::Tensor awq_gemm(torch::Tensor _in_feats, torch::Tensor _kernel,
         ldb, (scalar_t*)_out_feats.data_ptr(), temp_space, ldc,
         (uint32_t*)zeros, (scalar_t*)_scaling_factors.data_ptr(), stream);
   } else {
-    auto in_feats = reinterpret_cast<half*>(_in_feats.data_ptr<at::Half>());
+    auto in_feats = reinterpret_cast<half*>(_in_feats.mutable_data_ptr<torch::headeronly::Half>());
     auto scaling_factors =
-        reinterpret_cast<half*>(_scaling_factors.data_ptr<at::Half>());
-    auto out_feats = reinterpret_cast<half*>(_out_feats.data_ptr<at::Half>());
+        reinterpret_cast<half*>(_scaling_factors.mutable_data_ptr<torch::headeronly::Half>());
+    auto out_feats = reinterpret_cast<half*>(_out_feats.mutable_data_ptr<torch::headeronly::Half>());
     vllm::awq::launch_gemm<input_type, vllm::kU4.id(), output_type,
                            quant_packed_type>(
         group_size, num_in_feats, num_out_channels, num_in_channels,

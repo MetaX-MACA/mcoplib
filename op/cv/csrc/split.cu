@@ -70,8 +70,7 @@ void Split2Op(const T* __restrict input, T* __restrict output0, T* __restrict ou
 {
     constexpr int num_threads = 512;
     int num_elems = width * height;
-    constexpr int N = 16 / sizeof(T);
-    int gridsize = (num_elems + num_threads * N - 1) / (num_threads * N);
+    int gridsize = (num_elems + num_threads - 1) / num_threads;
     split2images<T><<<gridsize, num_threads, 0, stream>>>(input, output0, output1, width, height, input_stride, output_stride);
 }
 
@@ -80,8 +79,7 @@ void Split3Op(const T* __restrict input, T* __restrict output0, T* __restrict ou
 {
     constexpr int num_threads = 512;
     int num_elems = width * height;
-    constexpr int N = 16 / sizeof(T);
-    int gridsize = (num_elems + num_threads * N - 1) / (num_threads * N);
+    int gridsize = (num_elems + num_threads - 1) / num_threads;
     split3images<T><<<gridsize, num_threads, 0, stream>>>(input, output0, output1, output2, width, height, input_stride, output_stride);
 }
 
@@ -90,8 +88,7 @@ void Split4Op(const T* __restrict input, T* __restrict output0, T* __restrict ou
 {
     constexpr int num_threads = 512;
     int num_elems = width * height;
-    constexpr int N = 16 / sizeof(T);
-    int gridsize = (num_elems + num_threads * N - 1) / (num_threads * N);
+    int gridsize = (num_elems + num_threads - 1) / num_threads;
     split4images<T><<<gridsize, num_threads, 0, stream>>>(input, output0, output1, output2, output3, width, height, input_stride, output_stride);
 }
 

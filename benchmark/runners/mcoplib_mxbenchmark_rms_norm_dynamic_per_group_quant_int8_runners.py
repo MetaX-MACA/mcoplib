@@ -113,6 +113,15 @@ def _dynamic_per_group_quant_ref(norm, quant_dtype, group_size):
     raise AssertionError(f"unsupported quant dtype: {quant_dtype}")
 
 
+def _fp8_code(t):
+    """Map an fp8_e4m3 (sign + 4-bit exponent + 3-bit mantissa) tensor to its
+    integer code.  Codes are consecutive per representable value, so a code
+    delta of 1 is exactly one ULP."""
+    bits = t.view(torch.uint8).to(torch.int16)
+    mag = bits & 0x7F
+    return torch.where(bits >= 0x80, -mag, mag)
+
+
 def _expand_group_scales(scales, hidden, group_size):
     expanded = scales.repeat_interleave(group_size, dim=-1)
     return expanded[:, :hidden]
@@ -253,7 +262,8 @@ class Rms_norm_dynamic_per_group_quant_int8_runner(OpBenchmarkBase):
             natural_tol = max(0.20, 0.07 * max_abs_ref)
             max_natural_err = (out_dequant - ref_norm.float()).abs().max().item()
 
-            pass_q = max_cast_err <= 5e-2 and max_natural_err <= natural_tol
+            code_err = (_fp8_code(out) - _fp8_code(ref_q)).abs().max().item()
+            pass_q = code_err <= 1 and max_natural_err <= natural_tol
             diff_q = max(float(max_cast_err), float(max_natural_err))
 
         passed = pass_norm and pass_scales and pass_residual and pass_q

@@ -2,14 +2,16 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // Direct symmetric-memory DCP KV gather.
 
-#include <torch/library.h>
+#include <torch/csrc/stable/library.h>
 #include <torch/headeronly/core/ScalarType.h>
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../../torch_utils.h"
 
 #include <cstdio>
 
 #include "dcp_direct_common.cuh"
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -87,58 +89,60 @@ __global__ void materialize_kv_gather_kernel(const copy_t* received_kv,
 }
 
 void direct_dcp_kv_gather(
-    const torch::Tensor& local_kv, torch::Tensor& received_kv,
-    torch::Tensor& received_signal, torch::Tensor& completion,
-    torch::Tensor& epoch, torch::Tensor& gathered_kv,
+    const torch::stable::Tensor& local_kv, torch::stable::Tensor& received_kv,
+    torch::stable::Tensor& received_signal, torch::stable::Tensor& completion,
+    torch::stable::Tensor& epoch, torch::stable::Tensor& gathered_kv,
     int64_t world_size, int64_t rank, int64_t max_gathered_tokens,
     int64_t kv_mc_ptr, int64_t signal_mc_ptr) {
-  using torch::ScalarType;
+  DEBUG_TRACE_PARAMS(local_kv, received_kv, received_signal, completion, epoch, gathered_kv, world_size, rank, max_gathered_tokens, kv_mc_ptr, signal_mc_ptr);
+  DEBUG_DUMP_PARAMS(local_kv, received_kv, received_signal, completion, epoch, gathered_kv, world_size, rank, max_gathered_tokens, kv_mc_ptr, signal_mc_ptr);
+  using torch::headeronly::ScalarType;
 
-  TORCH_CHECK(local_kv.is_cuda(), "local kv must be a CUDA tensor");
+  STD_TORCH_CHECK(local_kv.is_cuda(), "local kv must be a CUDA tensor");
   ScalarType dtype = local_kv.scalar_type();
-  TORCH_CHECK(dtype == ScalarType::Half || dtype == ScalarType::BFloat16 ||
+  STD_TORCH_CHECK(dtype == ScalarType::Half || dtype == ScalarType::BFloat16 ||
                       dtype == ScalarType::Float8_e4m3fn,
                   "direct DCP kv-gather only supports FP16, BF16, and FP8");
-  TORCH_CHECK(local_kv.dim() == 2 && local_kv.is_contiguous(),
+  STD_TORCH_CHECK(local_kv.dim() == 2 && local_kv.is_contiguous(),
                   "local kv must be a contiguous [T,D] tensor");
-  TORCH_CHECK(world_size > 1, "world_size must be greater than 1");
-  TORCH_CHECK(rank >= 0 && rank < world_size, "invalid rank");
+  STD_TORCH_CHECK(world_size > 1, "world_size must be greater than 1");
+  STD_TORCH_CHECK(rank >= 0 && rank < world_size, "invalid rank");
 
   int64_t num_tokens = local_kv.size(0);
   int64_t token_dim = local_kv.size(1);
   int64_t element_size = local_kv.element_size();
-  TORCH_CHECK(num_tokens > 0 && token_dim > 0,
+  STD_TORCH_CHECK(num_tokens > 0 && token_dim > 0,
                   "local kv dimensions must be positive");
-  TORCH_CHECK(num_tokens * world_size <= max_gathered_tokens,
+  STD_TORCH_CHECK(num_tokens * world_size <= max_gathered_tokens,
                   "gathered kv exceeds symmetric kv-gather buffer capacity");
 
-  TORCH_CHECK(received_kv.is_cuda() && received_kv.scalar_type() == dtype &&
+  STD_TORCH_CHECK(received_kv.is_cuda() && received_kv.scalar_type() == dtype &&
                       received_kv.is_contiguous() && received_kv.dim() == 3 &&
                       received_kv.size(0) == 2 &&
                       received_kv.size(1) == max_gathered_tokens &&
                       received_kv.size(2) == token_dim,
                   "received kv has the wrong symmetric buffer layout");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       received_signal.is_cuda() && received_signal.is_contiguous() &&
           received_signal.scalar_type() == ScalarType::Int &&
           received_signal.dim() == 2 && received_signal.size(0) == 2 &&
           received_signal.size(1) == world_size,
       "received signal has the wrong symmetric buffer layout");
-  TORCH_CHECK(completion.is_cuda() && completion.is_contiguous() &&
+  STD_TORCH_CHECK(completion.is_cuda() && completion.is_contiguous() &&
                       completion.scalar_type() == ScalarType::Int &&
                       completion.numel() == 2,
                   "completion counter must be a two-element CUDA int32 tensor");
-  TORCH_CHECK(epoch.is_cuda() && epoch.is_contiguous() &&
+  STD_TORCH_CHECK(epoch.is_cuda() && epoch.is_contiguous() &&
                       epoch.scalar_type() == ScalarType::Long &&
                       epoch.numel() == 1,
                   "epoch must be a one-element CUDA int64 tensor");
-  TORCH_CHECK(gathered_kv.is_cuda() && gathered_kv.scalar_type() == dtype &&
+  STD_TORCH_CHECK(gathered_kv.is_cuda() && gathered_kv.scalar_type() == dtype &&
                       gathered_kv.is_contiguous() && gathered_kv.dim() == 2 &&
                       gathered_kv.size(0) == num_tokens * world_size &&
                       gathered_kv.size(1) == token_dim,
                   "gathered kv must be contiguous with shape [world_size*T,D]");
   int64_t device_index = local_kv.device().index();
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       received_kv.device().index() == device_index &&
           received_signal.device().index() == device_index &&
           completion.device().index() == device_index &&
@@ -156,14 +160,14 @@ void direct_dcp_kv_gather(
           0 &&
       slice_bytes % sizeof(uint4) == 0 &&
       slot_stride_bytes % sizeof(uint4) == 0;
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       vectorized,
       "direct DCP kv-gather requires 16-byte-aligned pointers and strides");
-  TORCH_CHECK(kv_mc_ptr != 0 && signal_mc_ptr != 0,
+  STD_TORCH_CHECK(kv_mc_ptr != 0 && signal_mc_ptr != 0,
                   "direct DCP kv-gather requires multicast pointers");
 
-  at::cuda::OptionalCUDAGuard const device_guard(device_index);
-  auto stream = at::cuda::getCurrentCUDAStream(device_index);
+  torch::stable::accelerator::DeviceGuard const device_guard(device_index);
+  cudaStream_t stream = ::get_current_cuda_stream(device_index);
   increment_epoch_kernel<<<1, 1, 0, stream>>>(
       epoch.mutable_data_ptr<int64_t>());
   check_cuda_launch("direct DCP kv-gather");
@@ -195,7 +199,7 @@ void direct_dcp_kv_gather(
 
 }  // namespace
 
-TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_kv_gather_ops) {
+STABLE_TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_kv_gather_ops) {
   direct_dcp_kv_gather_ops.def(
       "direct_dcp_kv_gather("
       "Tensor local_kv, Tensor! received_kv, Tensor! received_signal, "
@@ -205,6 +209,6 @@ TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_kv_gather_ops) {
       "int kv_mc_ptr, int signal_mc_ptr) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_kv_gather_ops) {
-  direct_dcp_kv_gather_ops.impl("direct_dcp_kv_gather", torch::kCUDA, direct_dcp_kv_gather);
+STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_kv_gather_ops) {
+  direct_dcp_kv_gather_ops.impl("direct_dcp_kv_gather", TORCH_BOX(&direct_dcp_kv_gather));
 }

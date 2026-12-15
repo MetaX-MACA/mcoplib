@@ -47,14 +47,8 @@
  */
 
 #include "torch_utils.h"
-
-#include <torch/all.h>
-
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-
-#include <c10/core/ScalarType.h>
-#include <c10/core/Device.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/device.h>
 
 #include "cuda_compat.h"
 #include "dispatch_utils.h"
@@ -65,6 +59,8 @@
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <type_traits>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm {
 namespace kimi_k3_fused_ops {
@@ -86,6 +82,13 @@ constexpr int kQkHeadDim = kQkNopeHeadDim + kQkRopeHeadDim;  // 192
 constexpr int kVHeadDim = 128;                               // V
 constexpr int kCacheEntry = kKvLoraRank + kQkRopeHeadDim;    // 576
 constexpr int kVecElems = 8;  // 8 bf16 == one uint4 load / one uint2 fp8 store
+// Max token count for the decode epilogue's 3-warps-per-row split; larger
+// batches have enough rows for one warp per row.
+constexpr int kDecodeRowSplitMaxTokens = 64;
+
+constexpr int kHeadsPerLightWarp = 4;
+
+constexpr int kTokensPerHeavyWarp = 2;
 
 #if defined(USE_ROCM) && defined(__gfx942__)
 constexpr float kFp8Max = 224.0f;
@@ -183,7 +186,7 @@ __device__ __forceinline__ void copyChunk8UnitFp8(uint8_t* dst,
     auto* output2 = reinterpret_cast<__nv_fp8x2_storage_t*>(&output);
   #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      if constexpr (std::is_same_v<scalar_t, c10::BFloat16>) {
+      if constexpr (std::is_same_v<scalar_t, torch::headeronly::BFloat16>) {
         output2[i] = __nv_cvt_bfloat16raw2_to_fp8x2(
             static_cast<__nv_bfloat162_raw>(input2[i]), __NV_SATFINITE,
             __NV_E4M3);
@@ -279,14 +282,18 @@ __device__ __forceinline__ void writePrefillQuery(
 // Concat + store a 576-wide latent: dst[e] = [a512 | b64], e in [0, 576). Used
 // for the decode query mqa_q = [ql_nope | q_pe] and the plain latent cache
 // entry [kv_c | k_pe]. FP8 packs to E4M3 (dst_elem_size 1); bf16 stores uint4.
+// A single warp passes (laneId, 32); a row split across W warps passes
+// (part * 32 + laneId, W * 32). __restrict__ lets the compiler batch loads
+// ahead of stores past the byte-typed dst.
 template <typename scalar_t, bool FP8, bool APPLY_ROPE = false>
-__device__ __forceinline__ void writeLatent576(void* dst, const scalar_t* a512,
-                                               const scalar_t* b64, int laneId,
-                                               int dst_elem_size,
-                                               float scale_inv,
-                                               const float* cos_sin = nullptr) {
+__device__ __forceinline__ void writeLatent576(
+    void* __restrict__ dst, const scalar_t* __restrict__ a512,
+    const scalar_t* __restrict__ b64, int lane, int lane_stride,
+    int dst_elem_size, float scale_inv,
+    const float* __restrict__ cos_sin = nullptr) {
   auto* d = reinterpret_cast<uint8_t*>(dst);
-  for (int e = laneId * kVecElems; e < kCacheEntry; e += 32 * kVecElems) {
+  for (int e = lane * kVecElems; e < kCacheEntry;
+       e += lane_stride * kVecElems) {
     if (e < kKvLoraRank) {
       copyChunk8<scalar_t, FP8>(d + e * dst_elem_size, a512 + e, scale_inv);
     } else {
@@ -296,6 +303,53 @@ __device__ __forceinline__ void writeLatent576(void* dst, const scalar_t* a512,
     }
   }
 }
+
+// Local E4M3FN encoder (RNE rounding, saturate to +-448), bit-identical to
+// torch's `.to(float8_e4m3fn)`. Kept private to this translation unit so the
+// shared quant_utils.cuh stub (whose missing specialization used to delete
+// this whole path under NDEBUG) stays untouched -- other ops are unaffected.
+namespace kimi_k3_fp8 {
+__device__ __forceinline__ uint8_t float_to_fp8_e4m3fn_bits(float val) {
+  constexpr uint32_t kFp8MaxBits = UINT32_C(0x43E00000);    // 448.0f
+  constexpr uint32_t kMinNormalBits = UINT32_C(121) << 23;  // 2^-6
+  constexpr uint32_t kDenormMask = UINT32_C(141) << 23;     // 2^14
+  uint32_t f_bits = __float_as_uint(val);
+  uint32_t const sign = f_bits & UINT32_C(0x80000000);
+  f_bits ^= sign;
+  uint32_t result;
+  if (f_bits >= kFp8MaxBits) {
+    result = UINT32_C(0x7E);  // saturate: e4m3fn has no inf
+  } else if (f_bits < kMinNormalBits) {
+    uint32_t const sum_bits = __float_as_uint(__uint_as_float(f_bits) +
+                                              __uint_as_float(kDenormMask));
+    result = sum_bits - kDenormMask;  // Each FP32 ULP at 2^14 is one FP8 subnormal step.
+  } else {
+    
+    uint32_t const mant_odd = (f_bits >> 20) & 1;
+    f_bits += UINT32_C(0x7FFFF) + mant_odd - UINT32_C(0x3C000000);
+    result = f_bits >> 20;  // 0x08..0x7E
+  }
+  return static_cast<uint8_t>(result | (sign >> 24));
+}
+
+__device__ __forceinline__ uint8_t scaled_quant_e4m3fn(float val,
+                                                        float scale) {
+  float const inv_scale = __builtin_mxc_rcpf(scale);
+  float const scaled = fminf(fmaxf(val * inv_scale, -448.0f), 448.0f);
+  return float_to_fp8_e4m3fn_bits(scaled);
+}
+
+__device__ __forceinline__ uint8_t quant_e4m3fn_normal_bits(float scaled) {
+  uint32_t f_bits = __float_as_uint(scaled);
+  uint32_t const sign = f_bits & UINT32_C(0x80000000);
+  f_bits ^= sign;
+  uint32_t const mant_odd = (f_bits >> 20) & 1;
+  f_bits += UINT32_C(0x7FFFF) + mant_odd - UINT32_C(0x3C000000);
+  return static_cast<uint8_t>((f_bits >> 20) | (sign >> 24));
+}
+
+constexpr float kMinNormalScaled = 0.0244140625f;  // 2^-6 * 1.25
+}  // namespace kimi_k3_fp8
 
 // Write [kv_c | k_pe] into the fp8_ds_mla 656B entry using one warp: NoPE 512
 // as fp8 in 4 tiles of 128 (per-tile dynamic absmax scale, 4 fp32 scales at
@@ -322,16 +376,16 @@ __device__ __forceinline__ void writeDsMlaCache(
   for (int offset = 4; offset > 0; offset /= 2) {
     max_abs = fmaxf(max_abs, VLLM_SHFL_XOR_SYNC_WIDTH(max_abs, offset, 8));
   }
-  float const tile_scale = fmaxf(max_abs / kFp8ScaleDivisor, FLT_MIN);
+  float tile_scale = fmaxf(max_abs / kFp8ScaleDivisor, 1e-4f);
+  tile_scale = exp2f(ceilf(log2f(tile_scale)));
   if ((laneId & 7) == 0) {
     reinterpret_cast<float*>(row)[kKvLoraRank / 4 + tile] = tile_scale;
   }
   uint8_t res[kElemsPerLane];
 #pragma unroll
   for (int i = 0; i < kElemsPerLane; i++) {
-    res[i] =
-        fp8::scaled_convert<uint8_t, scalar_t, Fp8KVCacheDataType::kFp8E4M3>(
-            vals[i], tile_scale);
+    res[i] = kimi_k3_fp8::scaled_quant_e4m3fn(static_cast<float>(vals[i]),
+                                              tile_scale);
   }
   *reinterpret_cast<uint4*>(row + laneId * kElemsPerLane) =
       *reinterpret_cast<const uint4*>(res);
@@ -349,6 +403,113 @@ __device__ __forceinline__ void writeDsMlaCache(
   } else {
     *reinterpret_cast<int32_t*>(rope_dst) =
         *reinterpret_cast<const int32_t*>(pe + laneId * 2);
+  }
+}
+
+template <typename scalar_t, bool APPLY_ROPE = false, int HT = 2>
+__device__ __forceinline__ void writeDsMlaCacheMulti(
+    uint8_t* const (&row)[HT], const scalar_t* const (&kvc)[HT],
+    const scalar_t* const (&pe)[HT], int laneId,
+    const float* const (&cos_sin)[HT]) {
+  constexpr int kElemsPerLane = kKvLoraRank / 32;  // 16
+  int const tile = laneId >> 3;                    // 8 lanes per tile
+  // ---- stage 1: all tokens' loads in flight ----
+  scalar_t vals[HT][kElemsPerLane];
+#pragma unroll
+  for (int t = 0; t < HT; ++t) {
+    *reinterpret_cast<uint4*>(vals[t]) =
+        *reinterpret_cast<const uint4*>(kvc[t] + laneId * kElemsPerLane);
+    *reinterpret_cast<uint4*>(vals[t] + 8) =
+        *reinterpret_cast<const uint4*>(kvc[t] + laneId * kElemsPerLane + 8);
+  }
+
+  // ---- stage 2: interleaved compute + store ----
+  float max_abs[HT];
+  float min_abs[HT];  // lane-local min |val|, for the subnormal fast-path test
+#pragma unroll
+  for (int t = 0; t < HT; ++t) {
+    max_abs[t] = 0.0f;
+    min_abs[t] = FLT_MAX;
+    for (int i = 0; i < kElemsPerLane; ++i) {
+      float const a = fabsf(static_cast<float>(vals[t][i]));
+      max_abs[t] = fmaxf(max_abs[t], a);
+      min_abs[t] = fminf(min_abs[t], a);
+    }
+  }
+#pragma unroll
+  for (int offset = 4; offset > 0; offset /= 2) {
+#pragma unroll
+    for (int t = 0; t < HT; ++t) {
+      max_abs[t] =
+          fmaxf(max_abs[t], VLLM_SHFL_XOR_SYNC_WIDTH(max_abs[t], offset, 8));
+    }
+  }
+  float tile_scale[HT];
+  float inv_scale[HT];
+#pragma unroll
+  for (int t = 0; t < HT; ++t) {
+    tile_scale[t] = fmaxf(max_abs[t] / kFp8ScaleDivisor, FLT_MIN);
+    // Hoisted: one fast-reciprocal per token instead of one per element.
+    inv_scale[t] = __builtin_mxc_rcpf(tile_scale[t]);
+  }
+  if ((laneId & 7) == 0) {
+#pragma unroll
+    for (int t = 0; t < HT; ++t) {
+      reinterpret_cast<float*>(row[t])[kKvLoraRank / 4 + tile] = tile_scale[t];
+    }
+  }
+  uint8_t res[HT][kElemsPerLane];
+#pragma unroll
+  for (int t = 0; t < HT; ++t) {
+    if (min_abs[t] * inv_scale[t] >= kimi_k3_fp8::kMinNormalScaled) {
+#pragma unroll
+      for (int i = 0; i < kElemsPerLane; ++i) {
+        float const scaled =
+            fminf(fmaxf(static_cast<float>(vals[t][i]) * inv_scale[t],
+                        -448.0f),
+                  448.0f);
+        res[t][i] = kimi_k3_fp8::quant_e4m3fn_normal_bits(scaled);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kElemsPerLane; ++i) {
+        res[t][i] = kimi_k3_fp8::scaled_quant_e4m3fn(
+            static_cast<float>(vals[t][i]), tile_scale[t]);
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < HT; ++t) {
+    *reinterpret_cast<uint4*>(row[t] + laneId * kElemsPerLane) =
+        *reinterpret_cast<const uint4*>(res[t]);
+  }
+  // rope segment: 64 bf16 = 32 lanes x 2 elems
+  if constexpr (APPLY_ROPE) {
+    using Converter = vllm::_typeConvert<scalar_t>;
+    using packed_t = typename Converter::packed_hip_type;
+#pragma unroll
+    for (int t = 0; t < HT; ++t) {
+      scalar_t* rope_dst =
+          reinterpret_cast<scalar_t*>(row[t]) + kKvLoraRank / 2 + 8 +
+          laneId * 2;
+      packed_t const src =
+          *reinterpret_cast<packed_t const*>(pe[t] + laneId * 2);
+      float2 const xy = Converter::convert(src);
+      float const cos = static_cast<float>(cos_sin[t][laneId]);
+      float const sin =
+          static_cast<float>(cos_sin[t][laneId + kQkRopeHeadDim / 2]);
+      *reinterpret_cast<packed_t*>(rope_dst) = Converter::convert(
+          make_float2(xy.x * cos - xy.y * sin, xy.x * sin + xy.y * cos));
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < HT; ++t) {
+      scalar_t* rope_dst =
+          reinterpret_cast<scalar_t*>(row[t]) + kKvLoraRank / 2 + 8 +
+          laneId * 2;
+      *reinterpret_cast<int32_t*>(rope_dst) =
+          *reinterpret_cast<const int32_t*>(pe[t] + laneId * 2);
+    }
   }
 }
 
@@ -403,7 +564,7 @@ __global__ void fusedKimiK3MLAKeyConcatKVCacheInsertKernel(
                       (slot_id % cache_block_size) * cache_token_stride;
       writeLatent576<scalar_t, false, APPLY_ROPE>(
           row, kv_c + tokenIdx * kv_c_tok_stride,
-          k_pe + tokenIdx * k_pe_tok_stride, laneId, sizeof(scalar_t), 1.0f,
+          k_pe + tokenIdx * k_pe_tok_stride, laneId, 32, sizeof(scalar_t), 1.0f,
           rope_cache);
     }
   }
@@ -487,7 +648,7 @@ __global__ void fusedKimiK3MLAQKVQuantKVCacheFp8Kernel(
                      (slot_id % cache_block_size) * cache_token_stride;
       writeLatent576<scalar_t, true, APPLY_ROPE>(
           row, kv_c + tokenIdx * kv_c_tok_stride,
-          k_pe + tokenIdx * k_pe_tok_stride, laneId, 1, ksi, rope_cache);
+          k_pe + tokenIdx * k_pe_tok_stride, laneId, 32, 1, ksi, rope_cache);
     }
   }
 
@@ -562,6 +723,26 @@ __global__ void fusedKimiK3MLAKVConcatPackKernel(
 #endif
 }
 
+// Rotate one uint4 chunk (8 bf16 = 4 pairs) by the cos/sin held in cs/sn.
+// Used by the 2-head light path for q and k_pe rotations.
+template <typename scalar_t>
+__device__ __forceinline__ uint4 rotateChunk8(uint4 v, float4 cs, float4 sn) {
+  using Converter = vllm::_typeConvert<scalar_t>;
+  using packed_t = typename Converter::packed_hip_type;
+  auto const* p = reinterpret_cast<packed_t const*>(&v);
+  uint4 out;
+  auto* o = reinterpret_cast<packed_t*>(&out);
+  float const cos_arr[kVecElems / 2] = {cs.x, cs.y, cs.z, cs.w};
+  float const sin_arr[kVecElems / 2] = {sn.x, sn.y, sn.z, sn.w};
+#pragma unroll
+  for (int i = 0; i < kVecElems / 2; i++) {
+    float2 const xy = Converter::convert(p[i]);
+    o[i] = Converter::convert(
+        make_float2(xy.x * cos_arr[i] - xy.y * sin_arr[i],
+                    xy.x * sin_arr[i] + xy.y * cos_arr[i]));
+  }
+  return out;
+}
 // ────────────────────────────────────────────────────────────────────────────
 // ds_mla variant: concat full key (bf16) + fp8_ds_mla latent cache insert
 //
@@ -573,7 +754,7 @@ __global__ void fusedKimiK3MLAKVConcatPackKernel(
 // (tile = L>>3, absmax-reduced within its 8-lane tile group), then all 32 lanes
 // write 2 RoPE bf16 each.
 // ────────────────────────────────────────────────────────────────────────────
-template <typename scalar_t, bool APPLY_ROPE>
+template <typename scalar_t, bool APPLY_ROPE,  int HP = kHeadsPerLightWarp>
 __global__ void fusedKimiK3MLAKeyConcatDsMlaInsertKernel(
     scalar_t* __restrict__ q, int64_t const q_tok_stride,
     int64_t const q_head_stride, const scalar_t* __restrict__ k_nope,
@@ -590,39 +771,150 @@ __global__ void fusedKimiK3MLAKeyConcatDsMlaInsertKernel(
   int const warpsPerBlock = blockDim.x / 32;
   int const laneId = threadIdx.x % 32;
   int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;
-  int const slotsPerToken = num_heads + 1;
-  int const tokenIdx = globalWarpIdx / slotsPerToken;
-  int const slotIdx = globalWarpIdx % slotsPerToken;
-  if (tokenIdx >= num_tokens) return;
-
+  int const lightOrders = (num_heads + HP - 1) / HP;
+  constexpr int kHeavyTokens = kTokensPerHeavyWarp;
+  int64_t const lightWarps =
+      static_cast<int64_t>(num_tokens) * lightOrders;
+  int64_t const heavyWarps =
+      (static_cast<int64_t>(num_tokens) + kHeavyTokens - 1) / kHeavyTokens;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
   cudaGridDependencySynchronize();
 #endif
+  if (globalWarpIdx < lightWarps) {//轻重分离
+    int const tokenIdx = globalWarpIdx / lightOrders;
+    int const slotIdx = globalWarpIdx % lightOrders;
 
-  const float* rope_cache = nullptr;
-  if constexpr (APPLY_ROPE) {
-    rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;
-  }
+    const float* rope_cache = nullptr;
+    if constexpr (APPLY_ROPE) {
+      rope_cache = cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;
+    }
+    int const h0 = slotIdx * HP;
+    scalar_t* qh0 = q + tokenIdx * q_tok_stride + h0 * q_head_stride;
+    const scalar_t* kn0 =
+        k_nope + tokenIdx * kn_tok_stride + h0 * kn_head_stride;
+    const scalar_t* pe = k_pe + tokenIdx * k_pe_tok_stride;
+    scalar_t* ko0 = k_out + tokenIdx * ko_tok_stride + h0 * ko_head_stride;
+    constexpr int kQChunks = HP * kQkRopeHeadDim / kVecElems;  // HP*8
+    uint4 qv = make_uint4(0, 0, 0, 0);
+    if (laneId < kQChunks && h0 + laneId / 8 < num_heads) {
+      scalar_t const* qh = qh0 + (laneId / 8) * q_head_stride;
+      qv = *reinterpret_cast<const uint4*>(
+          qh + kQkNopeHeadDim + (laneId & 7) * kVecElems);
+    }
+    constexpr int kKnChunks = HP * kQkNopeHeadDim / kVecElems;  // HP*16
+    constexpr int kKnRounds = (kKnChunks + 31) / 32;
+    uint4 kv[kKnRounds];
+#pragma unroll
+    for (int r = 0; r < kKnRounds; ++r) {
+      int const chunk = r * 32 + laneId;
+      kv[r] = make_uint4(0, 0, 0, 0);
+      if (chunk < kKnChunks && h0 + chunk / 16 < num_heads) {
+        const scalar_t* kn = kn0 + (chunk / 16) * kn_head_stride;
+        kv[r] = *reinterpret_cast<const uint4*>(
+            kn + (chunk & 15) * kVecElems);
+      }
+    }
+    uint4 pv = make_uint4(0, 0, 0, 0);
+    bool const pe_lane = laneId < kQkRopeHeadDim / kVecElems;  // 8 lanes
+    if (pe_lane) {
+      pv = *reinterpret_cast<const uint4*>(pe + laneId * kVecElems);
+    }
+    float4 cs = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 sn = make_float4(0.f, 0.f, 0.f, 0.f);
+    if constexpr (APPLY_ROPE) {
+      if (laneId < kQChunks) {
+        int const pair = (laneId & 7) * (kVecElems / 2);  // 0,4,8,...,28
+        cs = *reinterpret_cast<const float4*>(rope_cache + pair);
+        sn = *reinterpret_cast<const float4*>(
+            rope_cache + pair + kQkRopeHeadDim / 2);
+      }
+    }
 
-  if (slotIdx < num_heads) {
-    scalar_t* qh = q + tokenIdx * q_tok_stride + slotIdx * q_head_stride;
-    writePrefillQuery<scalar_t, false, APPLY_ROPE>(
-        qh, qh, laneId, sizeof(scalar_t), 1.0f, rope_cache);
-    // Full key (bf16): k_out[t, h] = [k_nope[t, h] | k_pe[t]].
-    writeFullKey<scalar_t, false, APPLY_ROPE>(
-        k_out + tokenIdx * ko_tok_stride + slotIdx * ko_head_stride,
-        k_nope + tokenIdx * kn_tok_stride + slotIdx * kn_head_stride,
-        k_pe + tokenIdx * k_pe_tok_stride, laneId, sizeof(scalar_t), 1.0f,
-        rope_cache);
+    if constexpr (APPLY_ROPE) {
+      if (laneId < kQChunks && h0 + laneId / 8 < num_heads) {
+        scalar_t* qh = qh0 + (laneId / 8) * q_head_stride;
+        *reinterpret_cast<uint4*>(
+            qh + kQkNopeHeadDim + (laneId & 7) * kVecElems) =
+            rotateChunk8<scalar_t>(qv, cs, sn);
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < kKnRounds; ++r) {
+      int const chunk = r * 32 + laneId;
+      if (chunk < kKnChunks && h0 + chunk / 16 < num_heads) {
+        scalar_t* ko = ko0 + (chunk / 16) * ko_head_stride;
+        *reinterpret_cast<uint4*>(ko + (chunk & 15) * kVecElems) = kv[r];
+      }
+    }
+    if (pe_lane) {
+      if constexpr (APPLY_ROPE) {
+        uint4 const rotated = rotateChunk8<scalar_t>(pv, cs, sn);
+#pragma unroll
+        for (int h = 0; h < HP; ++h) {
+          if (h0 + h < num_heads) {
+            *reinterpret_cast<uint4*>(ko0 + h * ko_head_stride +
+                                      kQkNopeHeadDim + laneId * kVecElems) =
+                rotated;
+          }
+        }
+      } else {
+#pragma unroll
+        for (int h = 0; h < HP; ++h) {
+          if (h0 + h < num_heads) {
+            *reinterpret_cast<uint4*>(ko0 + h * ko_head_stride +
+                                      kQkNopeHeadDim + laneId * kVecElems) =
+                pv;
+          }
+        }
+      }
+    }
   } else {
-    int64_t const slot_id = slot_mapping[tokenIdx];
-    if (slot_id >= 0) {
-      uint8_t* row = k_cache +
-                     (slot_id / cache_block_size) * cache_block_stride +
-                     (slot_id % cache_block_size) * cache_token_stride;
-      writeDsMlaCache<scalar_t, APPLY_ROPE>(
-          row, kv_c + tokenIdx * kv_c_tok_stride,
-          k_pe + tokenIdx * k_pe_tok_stride, laneId, rope_cache);
+    int64_t const heavyIdx = globalWarpIdx - lightWarps;
+    if (heavyIdx >= heavyWarps) return;
+    int const tokenIdx0 = heavyIdx * kHeavyTokens;
+    bool valid[kHeavyTokens];
+    uint8_t* row[kHeavyTokens];
+    const scalar_t* kvc[kHeavyTokens];
+    const scalar_t* pe[kHeavyTokens];
+    const float* rope_cache[kHeavyTokens];
+#pragma unroll
+    for (int t = 0; t < kHeavyTokens; ++t) {
+      rope_cache[t] = nullptr;
+    }
+#pragma unroll
+    for (int t = 0; t < kHeavyTokens; ++t) {
+      int const tokenIdx = tokenIdx0 + t;
+      int64_t const slot_id =
+          (tokenIdx < num_tokens) ? slot_mapping[tokenIdx] : -1;
+      valid[t] = slot_id >= 0;
+      if (valid[t]) {
+        row[t] = k_cache +
+                 (slot_id / cache_block_size) * cache_block_stride +
+                 (slot_id % cache_block_size) * cache_token_stride;
+        kvc[t] = kv_c + tokenIdx * kv_c_tok_stride;
+        pe[t] = k_pe + tokenIdx * k_pe_tok_stride;
+        if constexpr (APPLY_ROPE) {
+          rope_cache[t] =
+              cos_sin_cache + position_ids[tokenIdx] * kQkRopeHeadDim;
+        }
+      }
+    }
+    bool allValid = true;
+#pragma unroll
+    for (int t = 0; t < kHeavyTokens; ++t) {
+      allValid = allValid && valid[t];
+    }
+    if (allValid) {
+      writeDsMlaCacheMulti<scalar_t, APPLY_ROPE, kHeavyTokens>(
+          row, kvc, pe, laneId, rope_cache);
+    } else {
+#pragma unroll
+      for (int t = 0; t < kHeavyTokens; ++t) {
+        if (valid[t]) {
+          writeDsMlaCache<scalar_t, APPLY_ROPE>(row[t], kvc[t], pe[t], laneId,
+                                                rope_cache[t]);
+        }
+      }
     }
   }
 
@@ -635,8 +927,20 @@ __global__ void fusedKimiK3MLAKeyConcatDsMlaInsertKernel(
 // Decode epilogue: concat mqa_q = [ql_nope | q_pe] (576) + latent cache insert,
 // run right before forward_mqa. Q_FP8 quantizes mqa_q; KV_FP8 quantizes the
 // plain per-tensor cache. (ds_mla cache uses the separate kernel below.)
+//
+// SPLIT warps cooperate on each 576-wide row: decode batches have too few
+// rows to hide the load->store latency with one warp per row, so batches up
+// to kDecodeRowSplitMaxTokens launch SPLIT=3 (one 8-element chunk per lane).
+//
+// Only ql_nope / q_pe come from the producing GEMM chain, so everything else
+// (slot_mapping, scales, rope table, cache-row inputs) is read before the
+// grid-dependency wait, and the cache-slot warps skip the wait entirely.
+// The dependent-launch trigger stays at the end of the kernel: it releases
+// the consuming FMHA's grid-dependency wait, so it must not fire before this
+// kernel's stores to mqa_q are issued.
 // ────────────────────────────────────────────────────────────────────────────
-template <typename scalar_t, bool Q_FP8, bool KV_FP8, bool APPLY_ROPE>
+template <typename scalar_t, bool Q_FP8, bool KV_FP8, bool APPLY_ROPE,
+          int SPLIT = 1>
 __global__ void fusedKimiK3MLADecodeQConcatKVCacheKernel(
     const scalar_t* __restrict__ ql_nope, int64_t const qn_tok_stride,
     int64_t const qn_head_stride, const scalar_t* __restrict__ q_pe,
@@ -658,13 +962,13 @@ __global__ void fusedKimiK3MLADecodeQConcatKVCacheKernel(
   int const laneId = threadIdx.x % 32;
   int const globalWarpIdx = blockIdx.x * warpsPerBlock + threadIdx.x / 32;
   int const slotsPerToken = num_heads + 1;
-  int const tokenIdx = globalWarpIdx / slotsPerToken;
-  int const slotIdx = globalWarpIdx % slotsPerToken;
+  int const globalSlotIdx = globalWarpIdx / SPLIT;
+  int const part = globalWarpIdx % SPLIT;
+  int const tokenIdx = globalSlotIdx / slotsPerToken;
+  int const slotIdx = globalSlotIdx % slotsPerToken;
   if (tokenIdx >= num_tokens) return;
-
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
-  cudaGridDependencySynchronize();
-#endif
+  int const lane = part * 32 + laneId;
+  constexpr int kLaneStride = SPLIT * 32;
 
   const float* rope_cache = nullptr;
   if constexpr (APPLY_ROPE) {
@@ -673,12 +977,18 @@ __global__ void fusedKimiK3MLADecodeQConcatKVCacheKernel(
 
   if (slotIdx < num_heads) {
     float const qsi = Q_FP8 ? __ldg(q_scale_inv) : 1.0f;
-    writeLatent576<scalar_t, Q_FP8, APPLY_ROPE>(
+    uint8_t* const dst =
         reinterpret_cast<uint8_t*>(mqa_q) +
-            (tokenIdx * mq_tok_stride + slotIdx * mq_head_stride) * kMqElem,
-        ql_nope + tokenIdx * qn_tok_stride + slotIdx * qn_head_stride,
-        q_pe + tokenIdx * qpe_tok_stride + slotIdx * qpe_head_stride, laneId,
-        kMqElem, qsi, rope_cache);
+        (tokenIdx * mq_tok_stride + slotIdx * mq_head_stride) * kMqElem;
+    const scalar_t* const nope_src =
+        ql_nope + tokenIdx * qn_tok_stride + slotIdx * qn_head_stride;
+    const scalar_t* const pe_src =
+        q_pe + tokenIdx * qpe_tok_stride + slotIdx * qpe_head_stride;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+    writeLatent576<scalar_t, Q_FP8, APPLY_ROPE>(
+        dst, nope_src, pe_src, lane, kLaneStride, kMqElem, qsi, rope_cache);
   } else {
     int64_t const slot_id = slot_mapping[tokenIdx];
     if (slot_id >= 0) {
@@ -689,7 +999,7 @@ __global__ void fusedKimiK3MLADecodeQConcatKVCacheKernel(
                slot_id % cache_block_size * cache_token_stride) *
                   kCacheElem,
           kv_c + tokenIdx * kv_c_tok_stride, k_pe + tokenIdx * k_pe_tok_stride,
-          laneId, kCacheElem, ksi, rope_cache);
+          lane, kLaneStride, kCacheElem, ksi, rope_cache);
     }
   }
 
@@ -735,7 +1045,7 @@ __global__ void fusedKimiK3MLADecodeQConcatDsMlaKernel(
         mqa_q + tokenIdx * mq_tok_stride + slotIdx * mq_head_stride,
         ql_nope + tokenIdx * qn_tok_stride + slotIdx * qn_head_stride,
         q_pe + tokenIdx * qpe_tok_stride + slotIdx * qpe_head_stride, laneId,
-        sizeof(scalar_t), 1.0f, rope_cache);
+        32, sizeof(scalar_t), 1.0f, rope_cache);
   } else {
     int64_t const slot_id = slot_mapping[tokenIdx];
     if (slot_id >= 0) {
@@ -794,9 +1104,25 @@ static void launchPdl(KernelT kernel, int num_tokens, int num_heads,
   launchPdlSlots(kernel, num_tokens, num_heads + 1, 1, 0, stream, args...);
 }
 
+template <typename KernelT, typename... Args>
+static void launchPdlDsMla(KernelT kernel, int num_tokens, int num_heads,
+                           cudaStream_t stream, Args... args) {
+  int const lightOrders = (num_heads + kHeadsPerLightWarp - 1) /
+                          kHeadsPerLightWarp;
+  int64_t const lightWarps =
+      static_cast<int64_t>(num_tokens) * lightOrders;
+  int64_t const heavyWarps =
+      (num_tokens + kTokensPerHeavyWarp - 1) /
+      kTokensPerHeavyWarp;
+  int64_t const totalWarps = lightWarps + heavyWarps;
+  STD_TORCH_CHECK(totalWarps <= INT32_MAX, "ds_mla insert grid too large");
+  launchPdlSlots(kernel, static_cast<int>(totalWarps), 1, 1, 0, stream,
+                 args...);
+}
+
 void checkBfloat16Support(torch::headeronly::ScalarType dtype) {
 #ifndef USE_ROCM
-  if (dtype == torch::ScalarType::BFloat16) {
+  if (dtype == torch::headeronly::ScalarType::BFloat16) {
     static int const sm_version = getSMVersion();
     STD_TORCH_CHECK(
         sm_version >= 80,
@@ -817,21 +1143,21 @@ void checkBfloat16Support(torch::headeronly::ScalarType dtype) {
 // ────────────────────────────────────────────────────────────────────────────
 namespace {
 bool check_rope_inputs(
-    std::optional<torch::Tensor> const& position_ids,
-    std::optional<torch::Tensor> const& cos_sin_cache,
-    torch::Tensor const& /*input*/, int64_t num_tokens) {
+    std::optional<torch::stable::Tensor> const& position_ids,
+    std::optional<torch::stable::Tensor> const& cos_sin_cache,
+    torch::stable::Tensor const& /*input*/, int64_t num_tokens) {
   using torch::headeronly::ScalarType;
-  TORCH_CHECK(position_ids.has_value() == cos_sin_cache.has_value(),
+  STD_TORCH_CHECK(position_ids.has_value() == cos_sin_cache.has_value(),
                   "position_ids and cos_sin_cache must be provided together");
   if (!position_ids.has_value()) return false;
 
   auto const& positions = position_ids.value();
   auto const& rope_cache = cos_sin_cache.value();
-  TORCH_CHECK(positions.device().is_cuda() && positions.dim() == 1 &&
+  STD_TORCH_CHECK(positions.device().is_cuda() && positions.dim() == 1 &&
                       positions.scalar_type() == ScalarType::Long &&
                       positions.size(0) == num_tokens,
                   "position_ids must be int64 CUDA with shape [num_tokens]");
-  TORCH_CHECK(rope_cache.device().is_cuda() && rope_cache.dim() == 2 &&
+  STD_TORCH_CHECK(rope_cache.device().is_cuda() && rope_cache.dim() == 2 &&
                       rope_cache.size(1) == 64 && rope_cache.stride(1) == 1 &&
                       rope_cache.scalar_type() == ScalarType::Float,
                   "cos_sin_cache must have shape [max_position, 64], unit "
@@ -841,60 +1167,62 @@ bool check_rope_inputs(
 }  // namespace
 
 void fused_kimi_k3_mla_key_concat_kv_cache_insert(
-    torch::Tensor& q,                   // [Tp, H, 192]
-    torch::Tensor const& k_nope,        // [Tp, H, 128]
-    torch::Tensor const& k_pe,          // [Tp, 64]
-    torch::Tensor const& kv_c_normed,   // [Tp, 512]
-    torch::Tensor& k_out,               // [Tp, H, 192] bf16, written
-    torch::Tensor& k_cache,             // [nblk, bs, 576] bf16, written
-    torch::Tensor const& slot_mapping,  // [Tp] int64
-    int64_t cache_block_size, std::optional<torch::Tensor> position_ids,
-    std::optional<torch::Tensor> cos_sin_cache) {
+    torch::stable::Tensor& q,                   // [Tp, H, 192]
+    torch::stable::Tensor const& k_nope,        // [Tp, H, 128]
+    torch::stable::Tensor const& k_pe,          // [Tp, 64]
+    torch::stable::Tensor const& kv_c_normed,   // [Tp, 512]
+    torch::stable::Tensor& k_out,               // [Tp, H, 192] bf16, written
+    torch::stable::Tensor& k_cache,             // [nblk, bs, 576] bf16, written
+    torch::stable::Tensor const& slot_mapping,  // [Tp] int64
+    int64_t cache_block_size, std::optional<torch::stable::Tensor> position_ids,
+    std::optional<torch::stable::Tensor> cos_sin_cache) {
+  DEBUG_TRACE_PARAMS(q, k_nope, k_pe, kv_c_normed, k_out, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
+  DEBUG_DUMP_PARAMS(q, k_nope, k_pe, kv_c_normed, k_out, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       k_nope.device().is_cuda() && k_nope.dim() == 3 && k_nope.size(2) == 128,
       "k_nope shape [Tp, H, 128] CUDA");
-  TORCH_CHECK(q.device().is_cuda() && q.dim() == 3 && q.size(2) == 192,
+  STD_TORCH_CHECK(q.device().is_cuda() && q.dim() == 3 && q.size(2) == 192,
                   "q shape [Tp, H, 192] CUDA");
   // k_pe is a strided view of the fused QKV-LoRA GEMM output; the kernel takes
   // its row stride and reads the 64 cols contiguously, so unit last-dim stride
   // (not full contiguity) is all that is required.
-  TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
+  STD_TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
                       k_pe.stride(1) == 1 && k_pe.size(1) == 64,
                   "k_pe shape [Tp, 64], unit last-dim stride, CUDA");
-  TORCH_CHECK(kv_c_normed.device().is_cuda() &&
+  STD_TORCH_CHECK(kv_c_normed.device().is_cuda() &&
                       kv_c_normed.is_contiguous() && kv_c_normed.dim() == 2 &&
                       kv_c_normed.size(1) == 512,
                   "kv_c_normed shape [Tp, 512] contiguous CUDA");
-  TORCH_CHECK(k_out.device().is_cuda() && k_out.is_contiguous() &&
+  STD_TORCH_CHECK(k_out.device().is_cuda() && k_out.is_contiguous() &&
                       k_out.dim() == 3 && k_out.size(2) == 192,
                   "k_out shape [Tp, H, 192] contiguous CUDA");
-  TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
+  STD_TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
                       k_cache.size(1) == cache_block_size &&
                       k_cache.size(2) == 576 && k_cache.stride(2) == 1,
                   "k_cache shape [nblk, block_size, 576] contiguous CUDA");
-  TORCH_CHECK(slot_mapping.device().is_cuda() &&
+  STD_TORCH_CHECK(slot_mapping.device().is_cuda() &&
                       slot_mapping.scalar_type() == ScalarType::Long,
                   "slot_mapping must be int64 CUDA");
   ScalarType const dt = k_nope.scalar_type();
-  TORCH_CHECK(q.scalar_type() == dt && k_pe.scalar_type() == dt &&
+  STD_TORCH_CHECK(q.scalar_type() == dt && k_pe.scalar_type() == dt &&
                       kv_c_normed.scalar_type() == dt &&
                       k_out.scalar_type() == dt && k_cache.scalar_type() == dt,
                   "all tensors must share k_nope's (bf16/fp16) dtype");
 
   int const num_tokens = static_cast<int>(k_nope.size(0));
   int const num_heads = static_cast<int>(k_nope.size(1));
-  TORCH_CHECK(static_cast<int>(k_out.size(1)) == num_heads,
+  STD_TORCH_CHECK(static_cast<int>(k_out.size(1)) == num_heads,
                   "k_out head count must match k_nope");
-  TORCH_CHECK(q.size(0) == num_tokens && q.size(1) == num_heads,
+  STD_TORCH_CHECK(q.size(0) == num_tokens && q.size(1) == num_heads,
                   "q token/head dimensions must match k_nope");
   bool const apply_rope =
       check_rope_inputs(position_ids, cos_sin_cache, q, num_tokens);
   if (num_tokens == 0) return;
 
-  const at::cuda::CUDAGuard device_guard(k_nope.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(k_nope.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(k_nope.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(k_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(
       dt, "fused_kimi_k3_mla_key_concat_kv_cache_insert", [&] {
@@ -932,64 +1260,66 @@ void fused_kimi_k3_mla_key_concat_kv_cache_insert(
 }
 
 void fused_kimi_k3_mla_key_concat_ds_mla_insert(
-    torch::Tensor& q,                  // [Tp, H, 192]
-    torch::Tensor const& k_nope,       // [Tp, H, 128] bf16
-    torch::Tensor const& k_pe,         // [Tp, 64] bf16
-    torch::Tensor const& kv_c_normed,  // [Tp, 512] bf16
-    torch::Tensor& k_out,              // [Tp, H, 192] bf16, written
-    torch::Tensor& k_cache,            // [nblk, bs, 656] uint8, written
-    torch::Tensor const& slot_mapping,  // [Tp] int64
-    int64_t cache_block_size, std::optional<torch::Tensor> position_ids,
-    std::optional<torch::Tensor> cos_sin_cache) {
+    torch::stable::Tensor& q,                  // [Tp, H, 192]
+    torch::stable::Tensor const& k_nope,       // [Tp, H, 128] bf16
+    torch::stable::Tensor const& k_pe,         // [Tp, 64] bf16
+    torch::stable::Tensor const& kv_c_normed,  // [Tp, 512] bf16
+    torch::stable::Tensor& k_out,              // [Tp, H, 192] bf16, written
+    torch::stable::Tensor& k_cache,            // [nblk, bs, 656] uint8, written
+    torch::stable::Tensor const& slot_mapping,  // [Tp] int64
+    int64_t cache_block_size, std::optional<torch::stable::Tensor> position_ids,
+    std::optional<torch::stable::Tensor> cos_sin_cache) {
+  DEBUG_TRACE_PARAMS(q, k_nope, k_pe, kv_c_normed, k_out, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
+  DEBUG_DUMP_PARAMS(q, k_nope, k_pe, kv_c_normed, k_out, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = k_nope.scalar_type();
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       k_nope.device().is_cuda() && k_nope.dim() == 3 && k_nope.size(2) == 128,
       "k_nope shape [Tp, H, 128] CUDA");
-  TORCH_CHECK(q.device().is_cuda() && q.scalar_type() == dt &&
+  STD_TORCH_CHECK(q.device().is_cuda() && q.scalar_type() == dt &&
                       q.dim() == 3 && q.size(2) == 192,
                   "q shape [Tp, H, 192]");
-  TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
+  STD_TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
                       k_pe.stride(1) == 1 && k_pe.scalar_type() == dt &&
                       k_pe.size(1) == 64,
                   "k_pe shape [Tp, 64], unit last-dim stride");
-  TORCH_CHECK(kv_c_normed.device().is_cuda() &&
+  STD_TORCH_CHECK(kv_c_normed.device().is_cuda() &&
                       kv_c_normed.is_contiguous() &&
                       kv_c_normed.scalar_type() == dt &&
                       kv_c_normed.dim() == 2 && kv_c_normed.size(1) == 512,
                   "kv_c_normed shape [Tp, 512] contiguous");
-  TORCH_CHECK(k_out.device().is_cuda() && k_out.is_contiguous() &&
+  STD_TORCH_CHECK(k_out.device().is_cuda() && k_out.is_contiguous() &&
                       k_out.scalar_type() == dt && k_out.dim() == 3 &&
                       k_out.size(2) == 192,
                   "k_out shape [Tp, H, 192] contiguous");
   // fp8_ds_mla entry is 656 bytes stored as uint8.
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       k_cache.device().is_cuda() && k_cache.scalar_type() == ScalarType::Byte &&
           k_cache.dim() == 3 && k_cache.size(1) == cache_block_size &&
           k_cache.size(2) == 656 && k_cache.stride(2) == 1,
       "k_cache shape [nblk, block_size, 656] uint8 contiguous");
-  TORCH_CHECK(slot_mapping.device().is_cuda() &&
+  STD_TORCH_CHECK(slot_mapping.device().is_cuda() &&
                       slot_mapping.scalar_type() == ScalarType::Long,
                   "slot_mapping must be int64 CUDA");
 
   int const num_tokens = static_cast<int>(k_nope.size(0));
   int const num_heads = static_cast<int>(k_nope.size(1));
-  TORCH_CHECK(static_cast<int>(k_out.size(1)) == num_heads,
+  STD_TORCH_CHECK(static_cast<int>(k_out.size(1)) == num_heads,
                   "k_out head count must match k_nope");
-  TORCH_CHECK(q.size(0) == num_tokens && q.size(1) == num_heads,
+  STD_TORCH_CHECK(q.size(0) == num_tokens && q.size(1) == num_heads,
                   "q token/head dimensions must match k_nope");
   bool const apply_rope =
       check_rope_inputs(position_ids, cos_sin_cache, q, num_tokens);
   if (num_tokens == 0) return;
 
-  const at::cuda::CUDAGuard device_guard(k_nope.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(k_nope.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(k_nope.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(k_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(
       dt, "fused_kimi_k3_mla_key_concat_ds_mla_insert", [&] {
         auto launch = [&](auto kernel) {
-          kk3::launchPdl(
+          kk3::launchPdlDsMla(
               kernel, num_tokens, num_heads, stream,
               reinterpret_cast<scalar_t*>(q.mutable_data_ptr()), q.stride(0),
               q.stride(1),
@@ -1026,24 +1356,24 @@ namespace {
 // gathered context workspace, so only a unit last-dim stride (not full
 // contiguity) is required of the inputs. Returns true when `k_pe` is still in
 // the fp8 cache layout.
-bool check_kv_concat_inputs(torch::Tensor const& k_nope,
-                            torch::Tensor const& k_pe,
-                            torch::Tensor const& k_out,
+bool check_kv_concat_inputs(torch::stable::Tensor const& k_nope,
+                            torch::stable::Tensor const& k_pe,
+                            torch::stable::Tensor const& k_out,
                             torch::headeronly::ScalarType out_dtype) {
-  using torch::ScalarType;
+  using torch::headeronly::ScalarType;
   ScalarType const dt = k_nope.scalar_type();
-  TORCH_CHECK(k_nope.device().is_cuda() && k_nope.dim() == 3 &&
+  STD_TORCH_CHECK(k_nope.device().is_cuda() && k_nope.dim() == 3 &&
                       k_nope.size(2) == 128 && k_nope.stride(2) == 1,
                   "k_nope must be CUDA [T, H, 128] with unit last stride");
   bool const k_pe_is_fp8 = k_pe.scalar_type() == ScalarType::Float8_e4m3fn;
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       k_pe.device() == k_nope.device() && k_pe.dim() == 2 &&
           k_pe.size(1) == 64 && k_pe.stride(1) == 1 &&
           (k_pe.scalar_type() == dt ||
            (k_pe_is_fp8 && out_dtype == ScalarType::Float8_e4m3fn)),
       "k_pe must be CUDA [T, 64] with unit last-dim stride and use the input "
       "dtype, or float8_e4m3fn when the key output is fp8");
-  TORCH_CHECK(k_out.device() == k_nope.device() && k_out.is_contiguous() &&
+  STD_TORCH_CHECK(k_out.device() == k_nope.device() && k_out.is_contiguous() &&
                       k_out.scalar_type() == out_dtype && k_out.dim() == 3 &&
                       k_out.size(2) == 192 && k_out.size(0) == k_nope.size(0) &&
                       k_out.size(1) == k_nope.size(1) &&
@@ -1056,19 +1386,21 @@ bool check_kv_concat_inputs(torch::Tensor const& k_nope,
 }  // namespace
 
 void fused_kimi_k3_mla_kv_concat(
-    torch::Tensor const& k_nope,  // [T, H, 128] bf16/fp16
-    torch::Tensor const& k_pe,    // [T, 64] same dtype as k_nope
-    torch::Tensor& k_out) {       // [T, H, 192] same dtype, written
+    torch::stable::Tensor const& k_nope,  // [T, H, 128] bf16/fp16
+    torch::stable::Tensor const& k_pe,    // [T, 64] same dtype as k_nope
+    torch::stable::Tensor& k_out) {       // [T, H, 192] same dtype, written
+  DEBUG_TRACE_PARAMS(k_nope, k_pe, k_out);
+  DEBUG_DUMP_PARAMS(k_nope, k_pe, k_out);
   namespace kk3 = vllm::kimi_k3_fused_ops;
-  torch::ScalarType const dt = k_nope.scalar_type();
+  torch::headeronly::ScalarType const dt = k_nope.scalar_type();
   check_kv_concat_inputs(k_nope, k_pe, k_out, dt);
 
   int const num_tokens = static_cast<int>(k_nope.size(0));
   int const num_heads = static_cast<int>(k_nope.size(1));
   if (num_tokens == 0) return;
 
-  at::cuda::OptionalCUDAGuard const device_guard(k_nope.device());
-  auto stream = at::cuda::getCurrentCUDAStream(k_nope.get_device());
+  OptionalStableDeviceGuard const device_guard(k_nope.device());
+  auto stream = get_current_cuda_stream(k_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(dt, "fused_kimi_k3_mla_kv_concat", [&] {
     kk3::launchPdlSlots(
@@ -1084,23 +1416,25 @@ void fused_kimi_k3_mla_kv_concat(
 }
 
 void fused_kimi_k3_mla_kv_concat_quant_fp8(
-    torch::Tensor const& k_nope,  // [T, H, 128] bf16/fp16
-    torch::Tensor const& k_pe,    // [T, 64] bf16/fp16/fp8
-    torch::Tensor const& v,       // [T, H, 128] bf16/fp16
-    torch::Tensor& k_fp8,         // [T, H, 192] fp8, written
-    torch::Tensor& v_fp8) {       // [T, H, 128] fp8, written
+    torch::stable::Tensor const& k_nope,  // [T, H, 128] bf16/fp16
+    torch::stable::Tensor const& k_pe,    // [T, 64] bf16/fp16/fp8
+    torch::stable::Tensor const& v,       // [T, H, 128] bf16/fp16
+    torch::stable::Tensor& k_fp8,         // [T, H, 192] fp8, written
+    torch::stable::Tensor& v_fp8) {       // [T, H, 128] fp8, written
+  DEBUG_TRACE_PARAMS(k_nope, k_pe, v, k_fp8, v_fp8);
+  DEBUG_DUMP_PARAMS(k_nope, k_pe, v, k_fp8, v_fp8);
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = k_nope.scalar_type();
   bool const k_pe_is_fp8 =
       check_kv_concat_inputs(k_nope, k_pe, k_fp8, ScalarType::Float8_e4m3fn);
-  TORCH_CHECK(v.device() == k_nope.device() && v.scalar_type() == dt &&
+  STD_TORCH_CHECK(v.device() == k_nope.device() && v.scalar_type() == dt &&
                       v.dim() == 3 && v.size(2) == 128 && v.stride(2) == 1 &&
                       v.size(0) == k_nope.size(0) &&
                       v.size(1) == k_nope.size(1),
                   "v must match k_nope's dtype and token/head dimensions and "
                   "have shape [T, H, 128] with unit last stride");
-  TORCH_CHECK(v_fp8.device() == k_nope.device() && v_fp8.is_contiguous() &&
+  STD_TORCH_CHECK(v_fp8.device() == k_nope.device() && v_fp8.is_contiguous() &&
                       v_fp8.scalar_type() == ScalarType::Float8_e4m3fn &&
                       v_fp8.dim() == 3 && v_fp8.size(2) == 128 &&
                       v_fp8.size(0) == k_nope.size(0) &&
@@ -1112,8 +1446,8 @@ void fused_kimi_k3_mla_kv_concat_quant_fp8(
   int const num_heads = static_cast<int>(k_nope.size(1));
   if (num_tokens == 0) return;
 
-  at::cuda::OptionalCUDAGuard const device_guard(k_nope.device());
-  auto stream = at::cuda::getCurrentCUDAStream(k_nope.get_device());
+  OptionalStableDeviceGuard const device_guard(k_nope.device());
+  auto stream = get_current_cuda_stream(k_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(
       dt, "fused_kimi_k3_mla_kv_concat_quant_fp8", [&] {
@@ -1139,44 +1473,46 @@ void fused_kimi_k3_mla_kv_concat_quant_fp8(
 }
 
 void fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert(
-    torch::Tensor const& q,             // [Tp, H, 192] bf16
-    torch::Tensor const& k_nope,        // [Tp, H, 128] bf16
-    torch::Tensor const& k_pe,          // [Tp, 64] bf16
-    torch::Tensor const& kv_c_normed,   // [Tp, 512] bf16
-    torch::Tensor const& v,             // [Tp, H, 128] bf16
-    torch::Tensor& q_fp8,               // [Tp, H, 192] fp8, written
-    torch::Tensor& k_fp8,               // [Tp, H, 192] fp8, written
-    torch::Tensor& v_fp8,               // [Tp, H, 128] fp8, written
-    torch::Tensor& k_cache,             // [nblk, bs, 576] fp8, written
-    torch::Tensor const& slot_mapping,  // [Tp] int64
-    torch::Tensor const& q_scale_inv,   // scalar fp32 (1 / q scale)
-    torch::Tensor const& k_scale_inv,   // scalar fp32 (1 / k scale)
-    torch::Tensor const& v_scale_inv,   // scalar fp32 (1 / v scale)
-    torch::Tensor const& cache_scale_inv,  // scalar fp32 (1 / kv scale)
-    int64_t cache_block_size, std::optional<torch::Tensor> position_ids,
-    std::optional<torch::Tensor> cos_sin_cache) {
+    torch::stable::Tensor const& q,             // [Tp, H, 192] bf16
+    torch::stable::Tensor const& k_nope,        // [Tp, H, 128] bf16
+    torch::stable::Tensor const& k_pe,          // [Tp, 64] bf16
+    torch::stable::Tensor const& kv_c_normed,   // [Tp, 512] bf16
+    torch::stable::Tensor const& v,             // [Tp, H, 128] bf16
+    torch::stable::Tensor& q_fp8,               // [Tp, H, 192] fp8, written
+    torch::stable::Tensor& k_fp8,               // [Tp, H, 192] fp8, written
+    torch::stable::Tensor& v_fp8,               // [Tp, H, 128] fp8, written
+    torch::stable::Tensor& k_cache,             // [nblk, bs, 576] fp8, written
+    torch::stable::Tensor const& slot_mapping,  // [Tp] int64
+    torch::stable::Tensor const& q_scale_inv,   // scalar fp32 (1 / q scale)
+    torch::stable::Tensor const& k_scale_inv,   // scalar fp32 (1 / k scale)
+    torch::stable::Tensor const& v_scale_inv,   // scalar fp32 (1 / v scale)
+    torch::stable::Tensor const& cache_scale_inv,  // scalar fp32 (1 / kv scale)
+    int64_t cache_block_size, std::optional<torch::stable::Tensor> position_ids,
+    std::optional<torch::stable::Tensor> cos_sin_cache) {
+  DEBUG_TRACE_PARAMS(q, k_nope, k_pe, kv_c_normed, v, q_fp8, k_fp8, v_fp8, k_cache, slot_mapping, q_scale_inv, k_scale_inv, v_scale_inv, cache_scale_inv, cache_block_size, position_ids, cos_sin_cache);
+  DEBUG_DUMP_PARAMS(q, k_nope, k_pe, kv_c_normed, v, q_fp8, k_fp8, v_fp8, k_cache, slot_mapping, q_scale_inv, k_scale_inv, v_scale_inv, cache_scale_inv, cache_block_size, position_ids, cos_sin_cache);
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = k_nope.scalar_type();
-  auto check_in = [&](torch::Tensor const& t, int d2, char const* n) {
-    TORCH_CHECK(t.device().is_cuda() && t.scalar_type() == dt &&
+  auto check_in = [&](torch::stable::Tensor const& t, int d2, char const* n) {
+    STD_TORCH_CHECK(t.device().is_cuda() && t.scalar_type() == dt &&
                         t.dim() == 3 && t.size(2) == d2,
                     n);
   };
   check_in(q, 192, "q shape [Tp, H, 192]");
   check_in(k_nope, 128, "k_nope shape [Tp, H, 128]");
   check_in(v, 128, "v shape [Tp, H, 128]");
-  TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
+  STD_TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
                       k_pe.stride(1) == 1 && k_pe.scalar_type() == dt &&
                       k_pe.size(1) == 64,
                   "k_pe shape [Tp, 64], unit last-dim stride");
-  TORCH_CHECK(kv_c_normed.device().is_cuda() &&
+  STD_TORCH_CHECK(kv_c_normed.device().is_cuda() &&
                       kv_c_normed.is_contiguous() &&
                       kv_c_normed.scalar_type() == dt &&
                       kv_c_normed.dim() == 2 && kv_c_normed.size(1) == 512,
                   "kv_c_normed shape [Tp, 512] contiguous");
-  auto check_out = [&](torch::Tensor const& t, int d2, char const* n) {
-    TORCH_CHECK(t.device().is_cuda() && t.is_contiguous() &&
+  auto check_out = [&](torch::stable::Tensor const& t, int d2, char const* n) {
+    STD_TORCH_CHECK(t.device().is_cuda() && t.is_contiguous() &&
                         t.scalar_type() == ScalarType::Float8_e4m3fn &&
                         t.dim() == 3 && t.size(2) == d2,
                     n);
@@ -1184,16 +1520,16 @@ void fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert(
   check_out(q_fp8, 192, "q_fp8 shape [Tp, H, 192] fp8 contiguous");
   check_out(k_fp8, 192, "k_fp8 shape [Tp, H, 192] fp8 contiguous");
   check_out(v_fp8, 128, "v_fp8 shape [Tp, H, 128] fp8 contiguous");
-  TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
+  STD_TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
                       k_cache.size(1) == cache_block_size &&
                       k_cache.size(2) == 576 && k_cache.stride(2) == 1 &&
                       k_cache.scalar_type() == ScalarType::Float8_e4m3fn,
                   "k_cache shape [nblk, block_size, 576] fp8 contiguous");
-  TORCH_CHECK(slot_mapping.device().is_cuda() &&
+  STD_TORCH_CHECK(slot_mapping.device().is_cuda() &&
                       slot_mapping.scalar_type() == ScalarType::Long,
                   "slot_mapping must be int64 CUDA");
-  auto check_scale = [&](torch::Tensor const& s, char const* n) {
-    TORCH_CHECK(s.device().is_cuda() &&
+  auto check_scale = [&](torch::stable::Tensor const& s, char const* n) {
+    STD_TORCH_CHECK(s.device().is_cuda() &&
                         s.scalar_type() == ScalarType::Float && s.size(0) == 1,
                     n);
   };
@@ -1208,8 +1544,8 @@ void fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert(
       check_rope_inputs(position_ids, cos_sin_cache, q, num_tokens);
   if (num_tokens == 0) return;
 
-  const at::cuda::CUDAGuard device_guard(k_nope.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(k_nope.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(k_nope.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(k_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(
       dt, "fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert", [&] {
@@ -1260,55 +1596,57 @@ void fused_kimi_k3_mla_qkv_quant_kv_cache_fp8_insert(
 namespace {
 // Shared shape checks for the decode ops. Verifies the query/latent inputs and
 // slot_mapping; caller checks mqa_q / k_cache dtypes for its variant.
-void check_decode_inputs(torch::Tensor const& ql_nope,
-                         torch::Tensor const& q_pe,
-                         torch::Tensor const& kv_c_normed,
-                         torch::Tensor const& k_pe,
-                         torch::Tensor const& mqa_q,
-                         torch::Tensor const& slot_mapping) {
+void check_decode_inputs(torch::stable::Tensor const& ql_nope,
+                         torch::stable::Tensor const& q_pe,
+                         torch::stable::Tensor const& kv_c_normed,
+                         torch::stable::Tensor const& k_pe,
+                         torch::stable::Tensor const& mqa_q,
+                         torch::stable::Tensor const& slot_mapping) {
   using torch::headeronly::ScalarType;
   auto const dt = ql_nope.scalar_type();
-  TORCH_CHECK(ql_nope.device().is_cuda() && ql_nope.dim() == 3 &&
+  STD_TORCH_CHECK(ql_nope.device().is_cuda() && ql_nope.dim() == 3 &&
                       ql_nope.size(2) == 512,
                   "ql_nope shape [B, H, 512] CUDA");
-  TORCH_CHECK(q_pe.device().is_cuda() && q_pe.scalar_type() == dt &&
+  STD_TORCH_CHECK(q_pe.device().is_cuda() && q_pe.scalar_type() == dt &&
                       q_pe.dim() == 3 && q_pe.size(2) == 64,
                   "q_pe shape [B, H, 64]");
-  TORCH_CHECK(kv_c_normed.device().is_cuda() &&
+  STD_TORCH_CHECK(kv_c_normed.device().is_cuda() &&
                       kv_c_normed.is_contiguous() &&
                       kv_c_normed.scalar_type() == dt &&
                       kv_c_normed.dim() == 2 && kv_c_normed.size(1) == 512,
                   "kv_c_normed shape [B, 512] contiguous");
-  TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
+  STD_TORCH_CHECK(k_pe.device().is_cuda() && k_pe.dim() == 2 &&
                       k_pe.stride(1) == 1 && k_pe.scalar_type() == dt &&
                       k_pe.size(1) == 64,
                   "k_pe shape [B, 64], unit last-dim stride");
-  TORCH_CHECK(mqa_q.device().is_cuda() && mqa_q.is_contiguous() &&
+  STD_TORCH_CHECK(mqa_q.device().is_cuda() && mqa_q.is_contiguous() &&
                       mqa_q.dim() == 3 && mqa_q.size(2) == 576,
                   "mqa_q shape [B, H, 576] contiguous");
-  TORCH_CHECK(slot_mapping.device().is_cuda() &&
+  STD_TORCH_CHECK(slot_mapping.device().is_cuda() &&
                       slot_mapping.scalar_type() == ScalarType::Long,
                   "slot_mapping must be int64 CUDA");
 }
 }  // namespace
 
 void fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
-    torch::Tensor const& ql_nope,       // [B, H, 512] bf16
-    torch::Tensor const& q_pe,          // [B, H, 64] bf16
-    torch::Tensor const& kv_c_normed,   // [B, 512] bf16
-    torch::Tensor const& k_pe,          // [B, 64] bf16
-    torch::Tensor& mqa_q,               // [B, H, 576] bf16, written
-    torch::Tensor& k_cache,             // [nblk, bs, 576] bf16, written
-    torch::Tensor const& slot_mapping,  // [B] int64
-    int64_t cache_block_size, std::optional<torch::Tensor> position_ids,
-    std::optional<torch::Tensor> cos_sin_cache) {
+    torch::stable::Tensor const& ql_nope,       // [B, H, 512] bf16
+    torch::stable::Tensor const& q_pe,          // [B, H, 64] bf16
+    torch::stable::Tensor const& kv_c_normed,   // [B, 512] bf16
+    torch::stable::Tensor const& k_pe,          // [B, 64] bf16
+    torch::stable::Tensor& mqa_q,               // [B, H, 576] bf16, written
+    torch::stable::Tensor& k_cache,             // [nblk, bs, 576] bf16, written
+    torch::stable::Tensor const& slot_mapping,  // [B] int64
+    int64_t cache_block_size, std::optional<torch::stable::Tensor> position_ids,
+    std::optional<torch::stable::Tensor> cos_sin_cache) {
+  DEBUG_TRACE_PARAMS(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
+  DEBUG_DUMP_PARAMS(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = ql_nope.scalar_type();
   check_decode_inputs(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, slot_mapping);
-  TORCH_CHECK(mqa_q.scalar_type() == dt && k_cache.scalar_type() == dt,
+  STD_TORCH_CHECK(mqa_q.scalar_type() == dt && k_cache.scalar_type() == dt,
                   "mqa_q / k_cache must match ql_nope dtype (bf16)");
-  TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
+  STD_TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
                       k_cache.size(1) == cache_block_size &&
                       k_cache.size(2) == 576 && k_cache.stride(2) == 1,
                   "k_cache shape [nblk, block_size, 576] contiguous");
@@ -1318,14 +1656,14 @@ void fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
   bool const apply_rope =
       check_rope_inputs(position_ids, cos_sin_cache, q_pe, num_tokens);
   if (num_tokens == 0) return;
-  const at::cuda::CUDAGuard device_guard(ql_nope.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(ql_nope.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(ql_nope.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(ql_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(
       dt, "fused_kimi_k3_mla_decode_q_concat_kv_cache_insert", [&] {
-        auto launch = [&](auto kernel) {
-          kk3::launchPdl(
-              kernel, num_tokens, num_heads, stream,
+        auto launch = [&](auto kernel, int row_split) {
+          kk3::launchPdlSlots(
+              kernel, num_tokens, (num_heads + 1) * row_split, 1, 0, stream,
               reinterpret_cast<scalar_t const*>(ql_nope.const_data_ptr()),
               ql_nope.stride(0), ql_nope.stride(1),
               reinterpret_cast<scalar_t const*>(q_pe.const_data_ptr()),
@@ -1344,41 +1682,63 @@ void fused_kimi_k3_mla_decode_q_concat_kv_cache_insert(
                                cos_sin_cache.value().const_data_ptr())
                          : nullptr);
         };
+        // Split decode-sized rows across 3 warps (see the kernel comment).
+        bool const split_rows = num_tokens <= kk3::kDecodeRowSplitMaxTokens;
         if (apply_rope) {
-          launch(kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, false,
-                                                               false, true>);
+          if (split_rows) {
+            launch(
+                kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, false,
+                                                              false, true, 3>,
+                3);
+          } else {
+            launch(
+                kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, false,
+                                                              false, true>,
+                1);
+          }
         } else {
-          launch(kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, false,
-                                                               false, false>);
+          if (split_rows) {
+            launch(
+                kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, false,
+                                                              false, false, 3>,
+                3);
+          } else {
+            launch(
+                kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, false,
+                                                              false, false>,
+                1);
+          }
         }
       });
 }
 
 void fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert(
-    torch::Tensor const& ql_nope,       // [B, H, 512] bf16
-    torch::Tensor const& q_pe,          // [B, H, 64] bf16
-    torch::Tensor const& kv_c_normed,   // [B, 512] bf16
-    torch::Tensor const& k_pe,          // [B, 64] bf16
-    torch::Tensor& mqa_q,               // [B, H, 576] fp8, written
-    torch::Tensor& k_cache,             // [nblk, bs, 576] fp8, written
-    torch::Tensor const& slot_mapping,  // [B] int64
-    torch::Tensor const& q_scale_inv,   // scalar fp32 (1 / q scale)
-    torch::Tensor const& cache_scale_inv,  // scalar fp32 (1 / kv scale)
-    int64_t cache_block_size, std::optional<torch::Tensor> position_ids,
-    std::optional<torch::Tensor> cos_sin_cache) {
+    torch::stable::Tensor const& ql_nope,       // [B, H, 512] bf16
+    torch::stable::Tensor const& q_pe,          // [B, H, 64] bf16
+    torch::stable::Tensor const& kv_c_normed,   // [B, 512] bf16
+    torch::stable::Tensor const& k_pe,          // [B, 64] bf16
+    torch::stable::Tensor& mqa_q,               // [B, H, 576] fp8, written
+    torch::stable::Tensor& k_cache,             // [nblk, bs, 576] fp8, written
+    torch::stable::Tensor const& slot_mapping,  // [B] int64
+    torch::stable::Tensor const& q_scale_inv,   // scalar fp32 (1 / q scale)
+    torch::stable::Tensor const& cache_scale_inv,  // scalar fp32 (1 / kv scale)
+    int64_t cache_block_size, std::optional<torch::stable::Tensor> position_ids,
+    std::optional<torch::stable::Tensor> cos_sin_cache) {
+  DEBUG_TRACE_PARAMS(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping, q_scale_inv, cache_scale_inv, cache_block_size, position_ids, cos_sin_cache);
+  DEBUG_DUMP_PARAMS(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping, q_scale_inv, cache_scale_inv, cache_block_size, position_ids, cos_sin_cache);
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = ql_nope.scalar_type();
   check_decode_inputs(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, slot_mapping);
-  TORCH_CHECK(mqa_q.scalar_type() == ScalarType::Float8_e4m3fn,
+  STD_TORCH_CHECK(mqa_q.scalar_type() == ScalarType::Float8_e4m3fn,
                   "mqa_q must be float8_e4m3fn");
-  TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
+  STD_TORCH_CHECK(k_cache.device().is_cuda() && k_cache.dim() == 3 &&
                       k_cache.size(1) == cache_block_size &&
                       k_cache.size(2) == 576 && k_cache.stride(2) == 1 &&
                       k_cache.scalar_type() == ScalarType::Float8_e4m3fn,
                   "k_cache shape [nblk, block_size, 576] fp8 contiguous");
-  auto check_scale = [&](torch::Tensor const& s, char const* n) {
-    TORCH_CHECK(s.device().is_cuda() &&
+  auto check_scale = [&](torch::stable::Tensor const& s, char const* n) {
+    STD_TORCH_CHECK(s.device().is_cuda() &&
                         s.scalar_type() == ScalarType::Float && s.size(0) == 1,
                     n);
   };
@@ -1390,14 +1750,14 @@ void fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert(
   bool const apply_rope =
       check_rope_inputs(position_ids, cos_sin_cache, q_pe, num_tokens);
   if (num_tokens == 0) return;
-  const at::cuda::CUDAGuard device_guard(ql_nope.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(ql_nope.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(ql_nope.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(ql_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(
       dt, "fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert", [&] {
-        auto launch = [&](auto kernel) {
-          kk3::launchPdl(
-              kernel, num_tokens, num_heads, stream,
+        auto launch = [&](auto kernel, int row_split) {
+          kk3::launchPdlSlots(
+              kernel, num_tokens, (num_heads + 1) * row_split, 1, 0, stream,
               reinterpret_cast<scalar_t const*>(ql_nope.const_data_ptr()),
               ql_nope.stride(0), ql_nope.stride(1),
               reinterpret_cast<scalar_t const*>(q_pe.const_data_ptr()),
@@ -1417,32 +1777,51 @@ void fused_kimi_k3_mla_decode_q_concat_kv_cache_fp8_insert(
                                cos_sin_cache.value().const_data_ptr())
                          : nullptr);
         };
+        // Split decode-sized rows across 3 warps (see the kernel comment).
+        bool const split_rows = num_tokens <= kk3::kDecodeRowSplitMaxTokens;
         if (apply_rope) {
-          launch(kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, true,
-                                                               true, true>);
+          if (split_rows) {
+            launch(kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, true,
+                                                                 true, true, 3>,
+                   3);
+          } else {
+            launch(kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, true,
+                                                                 true, true>,
+                   1);
+          }
         } else {
-          launch(kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, true,
-                                                               true, false>);
+          if (split_rows) {
+            launch(
+                kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, true,
+                                                              true, false, 3>,
+                3);
+          } else {
+            launch(kk3::fusedKimiK3MLADecodeQConcatKVCacheKernel<scalar_t, true,
+                                                              true, false>,
+                1);
+          }
         }
       });
 }
 
 void fused_kimi_k3_mla_decode_q_concat_ds_mla_insert(
-    torch::Tensor const& ql_nope,      // [B, H, 512] bf16
-    torch::Tensor const& q_pe,         // [B, H, 64] bf16
-    torch::Tensor const& kv_c_normed,  // [B, 512] bf16
-    torch::Tensor const& k_pe,         // [B, 64] bf16
-    torch::Tensor& mqa_q,              // [B, H, 576] bf16, written
-    torch::Tensor& k_cache,            // [nblk, bs, 656] uint8, written
-    torch::Tensor const& slot_mapping,  // [B] int64
-    int64_t cache_block_size, std::optional<torch::Tensor> position_ids,
-    std::optional<torch::Tensor> cos_sin_cache) {
+    torch::stable::Tensor const& ql_nope,      // [B, H, 512] bf16
+    torch::stable::Tensor const& q_pe,         // [B, H, 64] bf16
+    torch::stable::Tensor const& kv_c_normed,  // [B, 512] bf16
+    torch::stable::Tensor const& k_pe,         // [B, 64] bf16
+    torch::stable::Tensor& mqa_q,              // [B, H, 576] bf16, written
+    torch::stable::Tensor& k_cache,            // [nblk, bs, 656] uint8, written
+    torch::stable::Tensor const& slot_mapping,  // [B] int64
+    int64_t cache_block_size, std::optional<torch::stable::Tensor> position_ids,
+    std::optional<torch::stable::Tensor> cos_sin_cache) {
+  DEBUG_TRACE_PARAMS(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
+  DEBUG_DUMP_PARAMS(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, k_cache, slot_mapping, cache_block_size, position_ids, cos_sin_cache);
   using torch::headeronly::ScalarType;
   namespace kk3 = vllm::kimi_k3_fused_ops;
   ScalarType const dt = ql_nope.scalar_type();
   check_decode_inputs(ql_nope, q_pe, kv_c_normed, k_pe, mqa_q, slot_mapping);
-  TORCH_CHECK(mqa_q.scalar_type() == dt, "mqa_q must be bf16 for ds_mla");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(mqa_q.scalar_type() == dt, "mqa_q must be bf16 for ds_mla");
+  STD_TORCH_CHECK(
       k_cache.device().is_cuda() && k_cache.scalar_type() == ScalarType::Byte &&
           k_cache.dim() == 3 && k_cache.size(1) == cache_block_size &&
           k_cache.size(2) == 656 && k_cache.stride(2) == 1,
@@ -1453,8 +1832,8 @@ void fused_kimi_k3_mla_decode_q_concat_ds_mla_insert(
   bool const apply_rope =
       check_rope_inputs(position_ids, cos_sin_cache, q_pe, num_tokens);
   if (num_tokens == 0) return;
-  const at::cuda::CUDAGuard device_guard(ql_nope.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(ql_nope.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(ql_nope.get_device_index());
+  cudaStream_t stream = get_current_cuda_stream(ql_nope.get_device_index());
 
   VLLM_DISPATCH_HALF_TYPES(
       dt, "fused_kimi_k3_mla_decode_q_concat_ds_mla_insert", [&] {

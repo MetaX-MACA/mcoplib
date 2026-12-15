@@ -6,6 +6,8 @@
 
 #include "../dispatch_utils.h"
 #include "layernorm_utils.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm {
 
@@ -561,6 +563,8 @@ void rms_norm_dynamic_per_group_quant(
     const std::optional<at::Tensor> &scale_ub,
     const std::optional<at::Tensor> &residual,
     bool trans_scale) {
+  DEBUG_TRACE_PARAMS(out, out_norm, input, weight, scales, quant_group_size, variance_epsilon, scale_ub, residual, trans_scale);
+  DEBUG_DUMP_PARAMS(out, out_norm, input, weight, scales, quant_group_size, variance_epsilon, scale_ub, residual, trans_scale);
   const auto fp8_type = is_fp8_ocp()
       ? c10::ScalarType::Float8_e4m3fn
       : c10::ScalarType::Float8_e4m3fnuz;

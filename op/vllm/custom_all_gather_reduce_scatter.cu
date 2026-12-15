@@ -1,16 +1,15 @@
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/device.h>
+#include <torch/csrc/stable/ops.h>
+#include <torch/csrc/stable/tensor.h>
 #include "torch_utils.h"
-
-#include <torch/all.h>
-#include <ATen/ATen.h>
-
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/CUDAException.h>
-#include <c10/core/ScalarType.h>
-#include <c10/core/Device.h>
-
 #include "custom_all_reduce.cuh"
 #include "custom_all_gather_reduce_scatter.cuh"
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm {
 
@@ -163,60 +162,116 @@ void CustomAllreduce::mnnvl_lamport_reduce_scatter(cudaStream_t stream,
 #undef MNNVL_LAMPORT_RS_LAUNCH
 }
 
+template <typename T>
+void CustomAllreduce::mnnvl_multimem_reduce_scatter(
+    cudaStream_t stream, const T* multicast_input, T* output,
+    Signal* local_signal, Signal* multicast_signal, int size, int block_limit) {
+#if defined(USE_ROCM)
+  throw std::runtime_error(
+      "MNNVL multimem reduce-scatter requires NVLS multicast and is not "
+      "supported on ROCm");
+#else
+  if (size <= 0)
+    throw std::runtime_error(
+        "MNNVL multimem reduce-scatter requires a non-empty input");
+  int size_bytes = size * sizeof(T);
+  if (size_bytes % (kMnnvlMultimemRsVectorBytes * world_size_) != 0)
+    throw std::runtime_error(
+        "MNNVL multimem reduce-scatter requires each output shard byte size "
+        "to be a multiple of 16");
+  if (block_limit <= 0 || block_limit > kMnnvlMultimemRsBlockLimit)
+    throw std::runtime_error(
+        "MNNVL multimem reduce-scatter block limit is out of range");
+
+  int packs_per_rank = size_bytes / kMnnvlMultimemRsVectorBytes / world_size_;
+  int packs_per_block = kMnnvlMultimemRsThreads * kMnnvlMultimemRsUnroll;
+  int blocks = std::min(
+      block_limit, (packs_per_rank + packs_per_block - 1) / packs_per_block);
+
+  #define MNNVL_MULTIMEM_RS_CASE(ngpus)                                 \
+    case ngpus:                                                         \
+      mnnvl_multimem_barrier_kernel<true, ngpus>                        \
+          <<<1, 1, 0, stream>>>(local_signal, multicast_signal, rank_); \
+      mnnvl_multimem_reduce_scatter_kernel<T, ngpus>                    \
+          <<<blocks, kMnnvlMultimemRsThreads, 0, stream>>>(             \
+              multicast_input, output, rank_, packs_per_rank);          \
+      mnnvl_multimem_barrier_kernel<false, ngpus>                       \
+          <<<1, 1, 0, stream>>>(local_signal, multicast_signal, rank_); \
+      break;
+
+  switch (world_size_) {
+    MNNVL_MULTIMEM_RS_CASE(2)
+    MNNVL_MULTIMEM_RS_CASE(4)
+    MNNVL_MULTIMEM_RS_CASE(8)
+    default:
+      throw std::runtime_error(
+          "MNNVL multimem reduce-scatter only supports num gpus in (2,4,8)");
+  }
+  #undef MNNVL_MULTIMEM_RS_CASE
+#endif
+}
+
 }  // namespace vllm
 
 using fptr_t = int64_t;
 static_assert(sizeof(void*) == sizeof(fptr_t));
 
-static inline bool _is_weak_contiguous(torch::Tensor& t) {
+static inline bool _is_weak_contiguous(torch::stable::Tensor& t) {
     return t.is_contiguous();
 }
 
-void custom_all_gather(fptr_t _fa, torch::Tensor& inp,
-                       torch::Tensor& out, fptr_t _reg_buffer,
+void custom_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
+                       torch::stable::Tensor& out, fptr_t _reg_buffer,
                        int64_t reg_buffer_sz_bytes) {
+  DEBUG_TRACE_PARAMS(_fa, inp, out, _reg_buffer, reg_buffer_sz_bytes);
+  DEBUG_DUMP_PARAMS(_fa, inp, out, _reg_buffer, reg_buffer_sz_bytes);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
-  const at::cuda::CUDAGuard device_guard(inp.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(inp.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(inp.get_device_index());
+  cudaStream_t stream = ::get_current_cuda_stream(inp.get_device_index());
 
-  TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
-  TORCH_CHECK((inp.numel() * fa->world_size_) == (out.numel()));
-  TORCH_CHECK(_is_weak_contiguous(out));
-  TORCH_CHECK(_is_weak_contiguous(inp));
+  STD_TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
+  STD_TORCH_CHECK((inp.numel() * fa->world_size_) == (out.numel()));
+  STD_TORCH_CHECK(_is_weak_contiguous(out));
+  STD_TORCH_CHECK(_is_weak_contiguous(inp));
   auto input_size = inp.numel() * inp.element_size();
   auto reg_buffer = reinterpret_cast<void*>(_reg_buffer);
-  TORCH_CHECK(reg_buffer != nullptr);
-  TORCH_CHECK((input_size) <= (reg_buffer_sz_bytes));
-  C10_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size, cudaMemcpyDeviceToDevice, stream));
+  STD_TORCH_CHECK(reg_buffer != nullptr);
+  STD_TORCH_CHECK((input_size) <= (reg_buffer_sz_bytes));
+  const cudaError_t copy_error = cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size, cudaMemcpyDeviceToDevice, stream);
+  STD_TORCH_CHECK(copy_error == cudaSuccess, cudaGetErrorString(copy_error));
   fa->allgather(stream, reg_buffer, out.mutable_data_ptr(), input_size);
 }
 
-void mnnvl_lamport_all_gather(fptr_t _fa, torch::Tensor& inp,
-                              torch::Tensor& out, fptr_t _local_buffer,
+void mnnvl_lamport_all_gather(fptr_t _fa, torch::stable::Tensor& inp,
+                              torch::stable::Tensor& out, fptr_t _local_buffer,
                               fptr_t _multicast_buffer, fptr_t _epoch_buffer,
                               int64_t stage_sz_bytes) {
+  DEBUG_TRACE_PARAMS(_fa, inp, out, _local_buffer, _multicast_buffer,
+                     _epoch_buffer, stage_sz_bytes);
+  DEBUG_DUMP_PARAMS(_fa, inp, out, _local_buffer, _multicast_buffer,
+                    _epoch_buffer, stage_sz_bytes);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
-  const at::cuda::CUDAGuard device_guard(inp.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(inp.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(inp.get_device_index());
+  cudaStream_t stream = ::get_current_cuda_stream(inp.get_device_index());
 
-  TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
-  TORCH_CHECK((inp.numel() * fa->world_size_) == (out.numel()));
-  TORCH_CHECK(_is_weak_contiguous(out));
-  TORCH_CHECK(_is_weak_contiguous(inp));
+  STD_TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
+  STD_TORCH_CHECK((inp.numel() * fa->world_size_) == (out.numel()));
+  STD_TORCH_CHECK(_is_weak_contiguous(out));
+  STD_TORCH_CHECK(_is_weak_contiguous(inp));
   auto input_size = inp.numel() * inp.element_size();
-  TORCH_CHECK((input_size * fa->world_size_) <= stage_sz_bytes);
+  STD_TORCH_CHECK((input_size * fa->world_size_) <= stage_sz_bytes);
   auto local_buffer = reinterpret_cast<void*>(_local_buffer);
   auto multicast_buffer = reinterpret_cast<void*>(_multicast_buffer);
   auto epochs = reinterpret_cast<uint32_t*>(_epoch_buffer);
   switch (out.scalar_type()) {
-    case at::ScalarType::Float: {
+    case torch::headeronly::ScalarType::Float: {
       fa->mnnvl_lamport_allgather<float>(
           stream, reinterpret_cast<float*>(inp.mutable_data_ptr()),
           reinterpret_cast<float*>(out.mutable_data_ptr()), local_buffer,
           multicast_buffer, epochs, input_size, stage_sz_bytes);
       break;
     }
-    case at::ScalarType::Half: {
+    case torch::headeronly::ScalarType::Half: {
       fa->mnnvl_lamport_allgather<half>(
           stream, reinterpret_cast<half*>(inp.mutable_data_ptr()),
           reinterpret_cast<half*>(out.mutable_data_ptr()), local_buffer,
@@ -224,7 +279,7 @@ void mnnvl_lamport_all_gather(fptr_t _fa, torch::Tensor& inp,
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-    case at::ScalarType::BFloat16: {
+    case torch::headeronly::ScalarType::BFloat16: {
       fa->mnnvl_lamport_allgather<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(inp.mutable_data_ptr()),
           reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), local_buffer,
@@ -239,38 +294,41 @@ void mnnvl_lamport_all_gather(fptr_t _fa, torch::Tensor& inp,
   }
 }
 
-void custom_reduce_scatter(fptr_t _fa, torch::Tensor& inp,
-                           torch::Tensor& out, fptr_t _reg_buffer,
+void custom_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
+                           torch::stable::Tensor& out, fptr_t _reg_buffer,
                            int64_t reg_buffer_sz_bytes) {
+  DEBUG_TRACE_PARAMS(_fa, inp, out, _reg_buffer, reg_buffer_sz_bytes);
+  DEBUG_DUMP_PARAMS(_fa, inp, out, _reg_buffer, reg_buffer_sz_bytes);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
-  const at::cuda::CUDAGuard device_guard(inp.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(inp.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(inp.get_device_index());
+  cudaStream_t stream = ::get_current_cuda_stream(inp.get_device_index());
 
-  TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
-  TORCH_CHECK((out.numel() * fa->world_size_) == (inp.numel()));
-  TORCH_CHECK(_is_weak_contiguous(out));
-  TORCH_CHECK(_is_weak_contiguous(inp));
+  STD_TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
+  STD_TORCH_CHECK((out.numel() * fa->world_size_) == (inp.numel()));
+  STD_TORCH_CHECK(_is_weak_contiguous(out));
+  STD_TORCH_CHECK(_is_weak_contiguous(inp));
   auto input_size = inp.numel() * inp.element_size();
   auto reg_buffer = reinterpret_cast<void*>(_reg_buffer);
-  TORCH_CHECK(reg_buffer != nullptr);
-  TORCH_CHECK((input_size) <= (reg_buffer_sz_bytes));
-  C10_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size,
-                                 cudaMemcpyDeviceToDevice, stream));
+  STD_TORCH_CHECK(reg_buffer != nullptr);
+  STD_TORCH_CHECK((input_size) <= (reg_buffer_sz_bytes));
+  const cudaError_t copy_error = cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size,
+                                 cudaMemcpyDeviceToDevice, stream);
+  STD_TORCH_CHECK(copy_error == cudaSuccess, cudaGetErrorString(copy_error));
   switch (out.scalar_type()) {
-    case at::ScalarType::Float: {
+    case torch::headeronly::ScalarType::Float: {
       fa->reduce_scatter<float>(
           stream, reinterpret_cast<float*>(reg_buffer),
           reinterpret_cast<float*>(out.mutable_data_ptr()), inp.numel());
       break;
     }
-    case at::ScalarType::Half: {
+    case torch::headeronly::ScalarType::Half: {
       fa->reduce_scatter<half>(stream, reinterpret_cast<half*>(reg_buffer),
                                reinterpret_cast<half*>(out.mutable_data_ptr()),
                                inp.numel());
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-    case at::ScalarType::BFloat16: {
+    case torch::headeronly::ScalarType::BFloat16: {
       fa->reduce_scatter<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(reg_buffer),
           reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), inp.numel());
@@ -283,31 +341,35 @@ void custom_reduce_scatter(fptr_t _fa, torch::Tensor& inp,
   }
 }
 
-void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::Tensor& inp,
-                                  torch::Tensor& out,
+void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
+                                  torch::stable::Tensor& out,
                                   fptr_t _local_buffer, fptr_t _epoch_buffer,
                                   int64_t stage_sz_bytes) {
+  DEBUG_TRACE_PARAMS(_fa, inp, out, _local_buffer, _epoch_buffer,
+                     stage_sz_bytes);
+  DEBUG_DUMP_PARAMS(_fa, inp, out, _local_buffer, _epoch_buffer,
+                    stage_sz_bytes);
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
-  const at::cuda::CUDAGuard device_guard(inp.device());
-  cudaStream_t stream = at::cuda::getCurrentCUDAStream(inp.get_device());
+  const torch::stable::accelerator::DeviceGuard device_guard(inp.get_device_index());
+  cudaStream_t stream = ::get_current_cuda_stream(inp.get_device_index());
 
-  TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
-  TORCH_CHECK((out.numel() * fa->world_size_) == (inp.numel()));
-  TORCH_CHECK(_is_weak_contiguous(out));
-  TORCH_CHECK(_is_weak_contiguous(inp));
+  STD_TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
+  STD_TORCH_CHECK((out.numel() * fa->world_size_) == (inp.numel()));
+  STD_TORCH_CHECK(_is_weak_contiguous(out));
+  STD_TORCH_CHECK(_is_weak_contiguous(inp));
   auto input_size = inp.numel() * inp.element_size();
-  TORCH_CHECK(input_size <= stage_sz_bytes);
+  STD_TORCH_CHECK(input_size <= stage_sz_bytes);
   auto local_buffer = reinterpret_cast<void*>(_local_buffer);
   auto epochs = reinterpret_cast<uint32_t*>(_epoch_buffer);
   switch (out.scalar_type()) {
-    case at::ScalarType::Float: {
+    case torch::headeronly::ScalarType::Float: {
       fa->mnnvl_lamport_reduce_scatter<float>(
           stream, reinterpret_cast<float*>(inp.mutable_data_ptr()),
           reinterpret_cast<float*>(out.mutable_data_ptr()), local_buffer,
           epochs, inp.numel(), stage_sz_bytes);
       break;
     }
-    case at::ScalarType::Half: {
+    case torch::headeronly::ScalarType::Half: {
       fa->mnnvl_lamport_reduce_scatter<half>(
           stream, reinterpret_cast<half*>(inp.mutable_data_ptr()),
           reinterpret_cast<half*>(out.mutable_data_ptr()), local_buffer, epochs,
@@ -315,7 +377,7 @@ void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::Tensor& inp,
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
-    case at::ScalarType::BFloat16: {
+    case torch::headeronly::ScalarType::BFloat16: {
       fa->mnnvl_lamport_reduce_scatter<nv_bfloat16>(
           stream, reinterpret_cast<nv_bfloat16*>(inp.mutable_data_ptr()),
           reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), local_buffer,
@@ -326,6 +388,67 @@ void mnnvl_lamport_reduce_scatter(fptr_t _fa, torch::Tensor& inp,
     default:
       throw std::runtime_error(
           "MNNVL Lamport reduce-scatter only supports float32, float16 and "
+          "bfloat16");
+  }
+}
+
+void mnnvl_multimem_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
+                                   torch::stable::Tensor& out,
+                                   fptr_t _local_buffer,
+                                   fptr_t _multicast_buffer,
+                                   int64_t stage_sz_bytes,
+                                   int64_t block_limit) {
+  DEBUG_TRACE_PARAMS(_fa, inp, out, _local_buffer, _multicast_buffer, stage_sz_bytes, block_limit);
+  DEBUG_DUMP_PARAMS(_fa, inp, out, _local_buffer, _multicast_buffer, stage_sz_bytes, block_limit);
+  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  const torch::stable::accelerator::DeviceGuard device_guard(inp.get_device_index());
+  const cudaStream_t stream =
+      ::get_current_cuda_stream(inp.get_device_index());
+
+  STD_TORCH_CHECK((inp.scalar_type()) == (out.scalar_type()));
+  STD_TORCH_CHECK((out.numel() * fa->world_size_) == (inp.numel()));
+  STD_TORCH_CHECK(inp.numel() > 0);
+  STD_TORCH_CHECK(_is_weak_contiguous(out));
+  STD_TORCH_CHECK(_is_weak_contiguous(inp));
+  auto input_size = inp.numel() * inp.element_size();
+  STD_TORCH_CHECK(input_size <= stage_sz_bytes);
+  auto local_buffer = reinterpret_cast<void*>(_local_buffer);
+  auto multicast_buffer = reinterpret_cast<void*>(_multicast_buffer);
+  STD_TORCH_CHECK(local_buffer != nullptr);
+  STD_TORCH_CHECK(multicast_buffer != nullptr);
+  auto* local_signal = reinterpret_cast<vllm::Signal*>(
+      static_cast<char*>(local_buffer) - sizeof(vllm::Signal));
+  auto* multicast_signal = reinterpret_cast<vllm::Signal*>(
+      static_cast<char*>(multicast_buffer) - sizeof(vllm::Signal));
+  auto copy_status = cudaMemcpyAsync(local_buffer, inp.const_data_ptr(), input_size, cudaMemcpyDeviceToDevice, stream);
+  STD_TORCH_CHECK(copy_status == cudaSuccess, "cudaMemcpyAsync failed: ", cudaGetErrorString(copy_status));
+  switch (out.scalar_type()) {
+    case torch::headeronly::ScalarType::Float: {
+      fa->mnnvl_multimem_reduce_scatter<float>(
+          stream, reinterpret_cast<float*>(multicast_buffer),
+          reinterpret_cast<float*>(out.mutable_data_ptr()), local_signal,
+          multicast_signal, inp.numel(), block_limit);
+      break;
+    }
+    case torch::headeronly::ScalarType::Half: {
+      fa->mnnvl_multimem_reduce_scatter<half>(
+          stream, reinterpret_cast<half*>(multicast_buffer),
+          reinterpret_cast<half*>(out.mutable_data_ptr()), local_signal,
+          multicast_signal, inp.numel(), block_limit);
+      break;
+    }
+#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+    case torch::headeronly::ScalarType::BFloat16: {
+      fa->mnnvl_multimem_reduce_scatter<nv_bfloat16>(
+          stream, reinterpret_cast<nv_bfloat16*>(multicast_buffer),
+          reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), local_signal,
+          multicast_signal, inp.numel(), block_limit);
+      break;
+    }
+#endif
+    default:
+      throw std::runtime_error(
+          "MNNVL multimem reduce-scatter only supports float32, float16 and "
           "bfloat16");
   }
 }

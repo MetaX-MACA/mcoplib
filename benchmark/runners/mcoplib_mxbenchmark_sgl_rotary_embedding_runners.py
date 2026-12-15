@@ -7,28 +7,36 @@ except ImportError:
     pass
 
 
-def _torch_neox_rope(q, k, positions, cos_sin_cache, head_size):
-    # cos_sin_cache: [max_position, head_size] where first half ([:head_size//2])
-    # is cos, second half ([head_size//2:]) is sin. NeoX style: pair
-    # (i, i+head_size//2). In-place on q and k.
+def _torch_rope(q, k, positions, cos_sin_cache, head_size, is_neox=True, inverse=False):
+    # cos_sin_cache: [max_position, head_size]; first half = cos, second half = sin.
+    # is_neox=True  -> NeoX pairs (i, i + head_size//2)
+    # is_neox=False -> GPT-J pairs (2i, 2i+1), cos index i
     num_tokens = q.shape[0]
     embed_dim = head_size // 2
     cos = cos_sin_cache[:, :embed_dim].float()
     sin = cos_sin_cache[:, embed_dim:2 * embed_dim].float()
+    if inverse:
+        sin = -sin
 
     def apply(x, pos):
         x = x.clone().float()
-        x1 = x[..., :embed_dim]
-        x2 = x[..., embed_dim:2 * embed_dim]
-        c = cos[pos]  # [num_tokens, embed_dim]
-        s = sin[pos]
-        c_b = c.unsqueeze(1).expand_as(x1)
-        s_b = s.unsqueeze(1).expand_as(x1)
-        o1 = x1 * c_b - x2 * s_b
-        o2 = x2 * c_b + x1 * s_b
-        out = torch.cat([o1, o2], dim=-1)
+        c_b = cos[pos].unsqueeze(1)  # [num_tokens, 1, embed_dim]
+        s_b = sin[pos].unsqueeze(1)
+        if is_neox:
+            x1 = x[..., :embed_dim]
+            x2 = x[..., embed_dim:2 * embed_dim]
+            o1 = x1 * c_b - x2 * s_b
+            o2 = x2 * c_b + x1 * s_b
+            out = torch.cat([o1, o2], dim=-1)
+        else:
+            xr = x[..., :2 * embed_dim]          # rotary part only
+            x1 = xr[..., 0::2]
+            x2 = xr[..., 1::2]
+            o1 = x1 * c_b - x2 * s_b
+            o2 = x2 * c_b + x1 * s_b
+            out = torch.stack([o1, o2], dim=-1).flatten(-2)
         if head_size > 2 * embed_dim:
-            out = torch.cat([out, x[..., 2 * embed_dim:].float()], dim=-1)
+            out = torch.cat([out, x[..., 2 * embed_dim:]], dim=-1)
         return out.to(q.dtype)
 
     q_out = apply(q, positions)
@@ -95,7 +103,7 @@ class Sgl_rotary_embedding_runner(OpBenchmarkBase):
         torch.ops.sgl_kernel.rotary_embedding(
             positions, q, k, self.head_size, cos_sin_cache, self.is_neox
         )
-        q_ref, k_ref = _torch_neox_rope(q_in, k_in, positions, cos_sin_cache, self.head_size)
+        q_ref, k_ref = _torch_rope(q_in, k_in, positions, cos_sin_cache, self.head_size, self.is_neox)
         q_match = self.check_diff(q, q_ref, threshold=0.99)
         k_match = self.check_diff(k, k_ref, threshold=0.99)
         return q_match[0] and k_match[0], 0.0 if (q_match[0] and k_match[0]) else 1.0

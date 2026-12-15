@@ -1,7 +1,5 @@
 #include <optional>
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../torch_utils.h"
 #include <algorithm>
 #include <limits>
 
@@ -9,6 +7,9 @@
 #include "attention_utils.cuh"
 #include "../quantization/w8a8/fp8/common.cuh"
 #include "../dispatch_utils.h"
+#include "../torch_utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm {
 
@@ -60,7 +61,7 @@ __global__ void merge_attn_states_kernel(
   // Pre-invert scale: multiplication is faster than division
   float fp8_scale_inv = 1.0f;
   if constexpr (USE_FP8_OUTPUT) {
-    fp8_scale_inv = 1.0f / *output_scale;
+    fp8_scale_inv = vllm::fp8_reciprocal_scale(*output_scale);
   }
 
   // If token_idx >= prefix_num_tokens, just copy from suffix
@@ -207,14 +208,14 @@ __global__ void merge_attn_states_kernel(
 // template<typename scalar_t>.
 #define DISPATCH_BY_SCALAR_DTYPE(scalar_dtype, fn)                      \
   {                                                                     \
-    if (scalar_dtype == at::ScalarType::Float) {                        \
+    if (scalar_dtype == torch::headeronly::ScalarType::Float) {                        \
       fn(float);                                                        \
-    } else if (scalar_dtype == at::ScalarType::Half) {                  \
+    } else if (scalar_dtype == torch::headeronly::ScalarType::Half) {                  \
       fn(uint16_t);                                                     \
-    } else if (scalar_dtype == at::ScalarType::BFloat16) {              \
+    } else if (scalar_dtype == torch::headeronly::ScalarType::BFloat16) {              \
       fn(__nv_bfloat16);                                                \
     } else {                                                            \
-      TORCH_CHECK(false, "Unsupported data type of O: ", scalar_dtype); \
+      STD_TORCH_CHECK(false, "Unsupported data type of O: ", scalar_dtype); \
     }                                                                   \
   }
 
@@ -224,11 +225,14 @@ __global__ void merge_attn_states_kernel(
     vllm::merge_attn_states_kernel<scalar_t, output_t, NUM_THREADS,         \
                                    USE_FP8_OUTPUT>                          \
         <<<grid, block, 0, stream>>>(                                       \
-            reinterpret_cast<output_t*>(output.data_ptr()), output_lse_ptr, \
-            reinterpret_cast<scalar_t*>(prefix_output.data_ptr()),          \
-            reinterpret_cast<float*>(prefix_lse.data_ptr()),                \
-            reinterpret_cast<scalar_t*>(suffix_output.data_ptr()),          \
-            reinterpret_cast<float*>(suffix_lse.data_ptr()), num_tokens,    \
+            reinterpret_cast<output_t*>(output.mutable_data_ptr()), output_lse_ptr, \
+            reinterpret_cast<const scalar_t*>(                               \
+                prefix_output.const_data_ptr()),                             \
+            reinterpret_cast<const float*>(prefix_lse.const_data_ptr()),     \
+            reinterpret_cast<const scalar_t*>(                               \
+                suffix_output.const_data_ptr()),                             \
+            reinterpret_cast<const float*>(suffix_lse.const_data_ptr()),     \
+            num_tokens,                                                      \
             num_heads, head_size, prefix_head_stride, output_head_stride,   \
             prefix_lse_head_stride, prefix_lse_token_stride,                \
             suffix_lse_head_stride, suffix_lse_token_stride,                \
@@ -257,11 +261,11 @@ __global__ void merge_attn_states_kernel(
  */
 template <typename scalar_t>
 void merge_attn_states_launcher(
-    torch::Tensor& output, std::optional<torch::Tensor> output_lse,
-    const torch::Tensor& prefix_output, const torch::Tensor& prefix_lse,
-    const torch::Tensor& suffix_output, const torch::Tensor& suffix_lse,
+    torch::stable::Tensor& output, std::optional<torch::stable::Tensor> output_lse,
+    const torch::stable::Tensor& prefix_output, const torch::stable::Tensor& prefix_lse,
+    const torch::stable::Tensor& suffix_output, const torch::stable::Tensor& suffix_lse,
     const std::optional<int64_t> prefill_tokens_with_context,
-    const std::optional<torch::Tensor>& output_scale) {
+    const std::optional<torch::stable::Tensor>& output_scale) {
   constexpr uint NUM_THREADS = 128;
   const uint num_tokens = output.size(0);
   const uint num_heads = output.size(1);
@@ -283,23 +287,23 @@ void merge_attn_states_launcher(
   }
   // Thread mapping is based on input BF16 pack_size
   const uint pack_size = 16 / sizeof(scalar_t);
-  TORCH_CHECK(head_size % pack_size == 0,
+  STD_TORCH_CHECK(head_size % pack_size == 0,
               "headsize must be multiple of pack_size:", pack_size);
 
   const uint prefix_num_tokens =
       prefill_tokens_with_context.has_value()
           ? static_cast<uint>(prefill_tokens_with_context.value())
           : num_tokens;
-  TORCH_CHECK(prefix_num_tokens <= num_tokens,
+  STD_TORCH_CHECK(prefix_num_tokens <= num_tokens,
               "prefix_num_tokens must be <= num_tokens");
 
   float* output_lse_ptr = nullptr;
   if (output_lse.has_value()) {
-    output_lse_ptr = output_lse.value().data_ptr<float>();
+    output_lse_ptr = output_lse.value().mutable_data_ptr<float>();
   }
-  float* output_scale_ptr = nullptr;
+  const float* output_scale_ptr = nullptr;
   if (output_scale.has_value()) {
-    output_scale_ptr = output_scale.value().data_ptr<float>();
+    output_scale_ptr = output_scale.value().const_data_ptr<float>();
   }
   // Process one pack elements per thread. for float, the
   // pack_size is 4 for half/bf16, the pack_size is 8.
@@ -309,12 +313,14 @@ void merge_attn_states_launcher(
   dim3 block(NUM_THREADS);
   dim3 grid((total_threads + NUM_THREADS - 1) / NUM_THREADS);
 
-  const c10::cuda::OptionalCUDAGuard device_guard(prefix_output.device());
-  auto stream = at::cuda::getCurrentCUDAStream();
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      prefix_output.get_device_index());
+  const cudaStream_t stream =
+      get_current_cuda_stream(prefix_output.get_device_index());
 
   if (output_scale.has_value()) {
     // FP8 output path - dispatch on output FP8 type
-    VLLM_DISPATCH_FP8_TYPES(output.scalar_type(), "merge_attn_states_fp8", [&] {
+    VLLM_STABLE_DISPATCH_FP8_TYPES(output.scalar_type(), "merge_attn_states_fp8", [&] {
       LAUNCH_MERGE_ATTN_STATES(scalar_t, fp8_t, NUM_THREADS, true);
     });
   } else {
@@ -333,26 +339,28 @@ void merge_attn_states_launcher(
 /*
 
 */
-void merge_attn_states(torch::Tensor& output,
-                       std::optional<torch::Tensor> output_lse,
-                       const torch::Tensor& prefix_output,
-                       const torch::Tensor& prefix_lse,
-                       const torch::Tensor& suffix_output,
-                       const torch::Tensor& suffix_lse,
+void merge_attn_states(torch::stable::Tensor& output,
+                       std::optional<torch::stable::Tensor> output_lse,
+                       const torch::stable::Tensor& prefix_output,
+                       const torch::stable::Tensor& prefix_lse,
+                       const torch::stable::Tensor& suffix_output,
+                       const torch::stable::Tensor& suffix_lse,
                        std::optional<int64_t> prefill_tokens_with_context,
-                       const std::optional<torch::Tensor>& output_scale) {
+                       const std::optional<torch::stable::Tensor>& output_scale) {
+  DEBUG_TRACE_PARAMS(output, output_lse, prefix_output, prefix_lse, suffix_output, suffix_lse, prefill_tokens_with_context, output_scale);
+  DEBUG_DUMP_PARAMS(output, output_lse, prefix_output, prefix_lse, suffix_output, suffix_lse, prefill_tokens_with_context, output_scale);
   if (output_scale.has_value()) {
-    TORCH_CHECK(output.scalar_type() == at::ScalarType::Float8_e4m3fn ||
-                    output.scalar_type() == at::ScalarType::Float8_e4m3fnuz,
+    STD_TORCH_CHECK(output.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn ||
+                    output.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fnuz,
                 "output must be FP8 when output_scale is provided, got: ",
                 output.scalar_type());
   } else {
-    TORCH_CHECK(output.scalar_type() == prefix_output.scalar_type(),
+    STD_TORCH_CHECK(output.scalar_type() == prefix_output.scalar_type(),
                 "output dtype (", output.scalar_type(),
                 ") must match prefix_output dtype (",
                 prefix_output.scalar_type(), ") when output_scale is not set");
   }
   // Always dispatch on prefix_output (input) dtype
-  DISPATCH_BY_SCALAR_DTYPE(prefix_output.dtype(),
+  DISPATCH_BY_SCALAR_DTYPE(prefix_output.scalar_type(),
                            CALL_MERGE_ATTN_STATES_LAUNCHER);
 }

@@ -1,3 +1,4 @@
+#include "torch_utils.h"
 /*
  * This file contains the CUDA kernels for the fused quantized layernorm.
  * The kernels correspond to the kernels in layernorm_kernels.cu, except they
@@ -9,10 +10,9 @@
 #include "quantization/w8a8/fp8/common.cuh"
 #include "dispatch_utils.h"
 #include "core/batch_invariant.hpp"
-#include <torch/cuda.h>
-#include <c10/cuda/CUDAGuard.h>
-
 #include <cub/cub.cuh>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace vllm {
 
@@ -165,12 +165,14 @@ fused_add_rms_norm_static_fp8_quant_kernel(
 
 }  // namespace vllm
 
-void rms_norm_static_fp8_quant(torch::Tensor& out,     // [..., hidden_size]
-                               torch::Tensor& input,   // [..., hidden_size]
-                               torch::Tensor& weight,  // [hidden_size]
-                               torch::Tensor& scale,   // [1]
+void rms_norm_static_fp8_quant(torch::stable::Tensor& out,     // [..., hidden_size]
+                               torch::stable::Tensor& input,   // [..., hidden_size]
+                               torch::stable::Tensor& weight,  // [hidden_size]
+                               torch::stable::Tensor& scale,   // [1]
                                double epsilon) {
-  TORCH_CHECK(out.is_contiguous());
+  DEBUG_TRACE_PARAMS(out, input, weight, scale, epsilon);
+  DEBUG_DUMP_PARAMS(out, input, weight, scale, epsilon);
+  STD_TORCH_CHECK(out.is_contiguous());
   int hidden_size = input.size(-1);
   int input_stride = input.stride(-2);
   int num_tokens = input.numel() / hidden_size;
@@ -180,17 +182,17 @@ void rms_norm_static_fp8_quant(torch::Tensor& out,     // [..., hidden_size]
   const int max_block_size =
       batch_invariant_launch ? 1024 : ((num_tokens < 256) ? 1024 : 256);
   dim3 block(std::min(hidden_size, max_block_size));
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const OptionalStableDeviceGuard device_guard(input.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
   VLLM_DISPATCH_FLOATING_TYPES(
       input.scalar_type(), "rms_norm_kernel_scalar_type", [&] {
         VLLM_DISPATCH_FP8_TYPES(
             out.scalar_type(), "rms_norm_kernel_fp8_type", [&] {
               vllm::rms_norm_static_fp8_quant_kernel<scalar_t, fp8_t>
                   <<<grid, block, 0, stream>>>(
-                      out.data_ptr<fp8_t>(), input.data_ptr<scalar_t>(),
-                      input_stride, weight.data_ptr<scalar_t>(),
-                      scale.data_ptr<float>(), epsilon, num_tokens,
+                      out.mutable_data_ptr<fp8_t>(), input.mutable_data_ptr<scalar_t>(),
+                      input_stride, weight.mutable_data_ptr<scalar_t>(),
+                      scale.mutable_data_ptr<float>(), epsilon, num_tokens,
                       hidden_size);
             });
       });
@@ -204,21 +206,23 @@ void rms_norm_static_fp8_quant(torch::Tensor& out,     // [..., hidden_size]
               vllm::fused_add_rms_norm_static_fp8_quant_kernel<scalar_t,     \
                                                                width, fp8_t> \
                   <<<grid, block, 0, stream>>>(                              \
-                      out.data_ptr<fp8_t>(), input.data_ptr<scalar_t>(),     \
-                      input_stride, residual.data_ptr<scalar_t>(),           \
-                      weight.data_ptr<scalar_t>(), scale.data_ptr<float>(),  \
+                      out.mutable_data_ptr<fp8_t>(), input.mutable_data_ptr<scalar_t>(),     \
+                      input_stride, residual.mutable_data_ptr<scalar_t>(),           \
+                      weight.mutable_data_ptr<scalar_t>(), scale.mutable_data_ptr<float>(),  \
                       epsilon, num_tokens, hidden_size);                     \
             });                                                              \
       });
 void fused_add_rms_norm_static_fp8_quant(
-    torch::Tensor& out,       // [..., hidden_size],
-    torch::Tensor& input,     // [..., hidden_size]
-    torch::Tensor& residual,  // [..., hidden_size]
-    torch::Tensor& weight,    // [hidden_size]
-    torch::Tensor& scale,     // [1]
+    torch::stable::Tensor& out,       // [..., hidden_size],
+    torch::stable::Tensor& input,     // [..., hidden_size]
+    torch::stable::Tensor& residual,  // [..., hidden_size]
+    torch::stable::Tensor& weight,    // [hidden_size]
+    torch::stable::Tensor& scale,     // [1]
     double epsilon) {
-  TORCH_CHECK(out.is_contiguous());
-  TORCH_CHECK(residual.is_contiguous());
+  DEBUG_TRACE_PARAMS(out, input, residual, weight, scale, epsilon);
+  DEBUG_DUMP_PARAMS(out, input, residual, weight, scale, epsilon);
+  STD_TORCH_CHECK(out.is_contiguous());
+  STD_TORCH_CHECK(residual.is_contiguous());
   int hidden_size = input.size(-1);
   int input_stride = input.stride(-2);
   int num_tokens = input.numel() / hidden_size;
@@ -232,8 +236,8 @@ void fused_add_rms_norm_static_fp8_quant(
   const int max_block_size =
       batch_invariant_launch ? 1024 : ((num_tokens < 256) ? 1024 : 256);
   dim3 block(std::min(hidden_size, max_block_size));
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const OptionalStableDeviceGuard device_guard(input.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
   /*If the tensor types are FP16/BF16, try to use the optimized kernel
     with packed + vectorized ops.
     Max optimization is achieved with a width-8 vector of FP16/BF16s
@@ -241,9 +245,9 @@ void fused_add_rms_norm_static_fp8_quant(
     However, this requires each tensor's data to be aligned to 16
     bytes.
    */
-  auto inp_ptr = reinterpret_cast<std::uintptr_t>(input.data_ptr());
-  auto res_ptr = reinterpret_cast<std::uintptr_t>(residual.data_ptr());
-  auto wt_ptr = reinterpret_cast<std::uintptr_t>(weight.data_ptr());
+  auto inp_ptr = reinterpret_cast<std::uintptr_t>(input.mutable_data_ptr());
+  auto res_ptr = reinterpret_cast<std::uintptr_t>(residual.mutable_data_ptr());
+  auto wt_ptr = reinterpret_cast<std::uintptr_t>(weight.mutable_data_ptr());
   bool ptrs_are_aligned =
       inp_ptr % 16 == 0 && res_ptr % 16 == 0 && wt_ptr % 16 == 0;
   if (ptrs_are_aligned && hidden_size % 8 == 0 && input_stride % 8 == 0) {

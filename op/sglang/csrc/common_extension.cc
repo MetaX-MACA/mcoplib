@@ -59,7 +59,28 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "bool return_lse=False) -> Tensor[]");
   m.impl("sparse_attention_fwd", torch::kCUDA, &sparse_attention_fwd);
 
+  m.def("sparse_prefill_q8kv8_dispatch(Tensor q, Tensor kv, Tensor indices, Tensor q_scale, Tensor kv_scale, "
+        "Tensor(a!) out, Tensor(b!) max_logits, Tensor(c!) lse, "
+        "int s_q, int s_kv, int h_q, int h_kv, int d_qk, int d_v, int topk, "
+        "float sm_scale, int cuda_stream) -> ()");
+  m.impl("sparse_prefill_q8kv8_dispatch", torch::kCUDA, &sparse_prefill_q8kv8_dispatch);
+
+  m.def("sparse_prefill_q8kv8_dispatch_full(Tensor q, Tensor kv, Tensor indices, Tensor q_scale, Tensor kv_scale, Tensor attn_sink, Tensor topk_length, "
+        "Tensor(a!) out, Tensor(b!) max_logits, Tensor(c!) lse, "
+        "int s_q, int s_kv, int h_q, int h_kv, int d_qk, int d_v, int topk, "
+        "float sm_scale, int cuda_stream) -> ()");
+  m.impl("sparse_prefill_q8kv8_dispatch_full", torch::kCUDA, &sparse_prefill_q8kv8_dispatch_full);
+
+  m.def("sparse_prefill_q8kv8_dispatch_topk_length(Tensor q, Tensor kv, Tensor indices, Tensor q_scale, Tensor kv_scale, Tensor topk_length, "
+        "Tensor(a!) out, Tensor(b!) max_logits, Tensor(c!) lse, "
+        "int s_q, int s_kv, int h_q, int h_kv, int d_qk, int d_v, int topk, "
+        "float sm_scale, int cuda_stream) -> ()");
+  m.impl("sparse_prefill_q8kv8_dispatch_topk_length", torch::kCUDA, &sparse_prefill_q8kv8_dispatch_topk_length);
+
   m.def("sparse_attention_clear_cache() -> ()", &sparse_attention_clear_cache);
+
+  m.def("chunk_kda_fwd_intra_token_parallel(Tensor q, Tensor k, Tensor g, Tensor beta, Tensor(a!) aqk, Tensor(b!) akk, float scale) -> ()");
+  m.impl("chunk_kda_fwd_intra_token_parallel", torch::kCUDA, &chunk_kda_fwd_intra_token_parallel);
 
   /*
    * From csrc/elementwise
@@ -69,6 +90,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
 
   m.def("fused_add_rmsnorm(Tensor! input, Tensor! residual, Tensor weight, float eps, bool enable_pdl) -> ()");
   m.impl("fused_add_rmsnorm", torch::kCUDA, &sgl_fused_add_rmsnorm);
+
+
+  m.def("fused_hc_head(Tensor! output, Tensor x, Tensor hc_fn, Tensor hc_scale, "
+      "Tensor hc_base, float norm_eps, float hc_eps) -> ()");
+  m.impl("fused_hc_head", torch::kCUDA, &sgl_fused_hc_head);
 
 //   m.def("gemma_rmsnorm(Tensor! output, Tensor input, Tensor weight, float eps, bool enable_pdl) -> ()");
 //   m.impl("gemma_rmsnorm", torch::kCUDA, &gemma_rmsnorm);
@@ -304,6 +330,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "dsv4_fused_q_norm_rope(Tensor q_input, Tensor! q_output, Tensor freqs_cis, Tensor positions, float eps) -> ()");
   m.impl("dsv4_fused_q_norm_rope", torch::kCUDA, &dsv4_fused_q_norm_rope);
 
+  m.def("fused_invrope_wo_a_bf16_int8_cuda(Tensor(a!) x, Tensor weight, Tensor freqs_real, Tensor positions) -> (Tensor, Tensor)");
+  m.impl("fused_invrope_wo_a_bf16_int8_cuda", torch::kCUDA, &fused_invrope_wo_a_bf16_int8_cuda);
+
     // MiniMax-M3 fused GemmaRMSNorm + partial NeoX RoPE (multi-group, in place)
   m.def(
       "fused_gemma_qknorm_rope(Tensor! qkv, Tensor w0, Tensor w1, Tensor w2, Tensor w3, "
@@ -321,6 +350,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "dsv4_fused_q_indexer_rope_hadamard_quant(Tensor q_input, Tensor! q_fp8, Tensor weight, "
       "Tensor! weights_out, float weight_scale, Tensor freqs_cis, Tensor positions) -> ()");
   m.impl("dsv4_fused_q_indexer_rope_hadamard_quant", torch::kCUDA, &dsv4_fused_q_indexer_rope_hadamard_quant);
+  
+  m.def(
+      "deepseek_qk_rope(Tensor! q, Tensor!? k, Tensor freqs_cis, Tensor positions, bool inverse) -> ()");
+  m.impl("deepseek_qk_rope", torch::kCUDA, &deepseek_qk_rope);
 
   m.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "
@@ -744,7 +777,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
      "per_token_cast_to_fp8("
       "   Tensor! out, Tensor! scale, "
-      "   Tensor input, bool trans_scale=False) -> ()");
+      "   Tensor input, bool trans_scale=False, "
+      "   float eps=1e-10, bool scale_ue8m0=False) -> ()");
   m.impl("per_token_cast_to_fp8", torch::kCUDA, &per_token_cast_to_fp8);
   m.def(
       "timestep_embedding(Tensor input,"
@@ -754,7 +788,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "float downscale_freq_shift,"
       "float scale,"
       "int max_period) -> Tensor");
-  m.impl("timestep_embedding", torch::kCUDA, &timestep_embedding);  
+  m.impl("timestep_embedding", torch::kCUDA, &timestep_embedding);
+
+  m.def(
+    "silu_and_mul_clamp_check(Tensor input,"
+    "Tensor output,"
+    "float swiglu_limit) -> ()");
+  m.impl("silu_and_mul_clamp_check", torch::kCUDA, &silu_and_mul_clamp_check);
 }
 
 REGISTER_EXTENSION(common_ops)

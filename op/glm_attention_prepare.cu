@@ -51,15 +51,6 @@ inline __device__ void apply_token_rotary_embedding(
     x_ptr[do_idx] = x * cos - y * sin;
     y_ptr[do_idx] = y * cos + x * sin;
 
-    // if (blockIdx.x == 0 && threadIdx.x == 0) {
-    //     printf("do_idx = %d\n", do_idx);
-    //     printf("x = %f\n", float(x));
-    //     printf("y = %f\n", float(y));
-    //     printf("cos = %f\n", float(cos));
-    //     printf("sin = %f\n", float(sin));
-    //     printf("res 0 = %f\n", float(x_ptr[do_idx]));
-    //     printf("res 1 = %f\n", float(y_ptr[do_idx]));
-    // }
 }
 
 template <typename scalar_t, int cg_size, int vec_size>
@@ -282,20 +273,6 @@ __global__ void fused_attention_prepare(
     if (head_idx < num_kv_heads) {
         k_rms = rms_norm_func_one_load<scalar_t, cg_size, vec_size>(cg, qkv + k_start_offset, head_size, eps);
     }
-
-    // if (blockIdx.x == 0 && threadIdx.x == 0) {
-    //     printf("q_rms = %f\n", q_rms);
-    //     printf("k_rms = %f\n", k_rms);
-    //     printf("token_idx = %d\n", token_idx);
-    //     printf("head_idx = %d\n", head_idx);
-    //     printf("cg_idx = %d\n", cg_idx);
-    //     printf("q_start_offset = %d\n", q_start_offset);
-    //     printf("k_start_offset = %d\n", k_start_offset);
-    //     printf("q_stride = %d\n", q_stride);
-    //     printf("k_stride = %d\n", k_stride);
-    //     printf("q_out_offset = %d\n", q_out_offset);
-    //     printf("k_out_offset = %d\n", k_out_offset);
-    // }
 
     apply_rotary_embedding<scalar_t, cg_size, vec_size / 4>(cg, qkv + q_start_offset, qkv + k_start_offset, out_q + q_out_offset, out_kv + k_out_offset, weight, q_rms, k_rms,
                                                         base, positions[token_idx],

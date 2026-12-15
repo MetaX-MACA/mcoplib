@@ -213,3 +213,33 @@ def test_merge_attn_states(num_tokens: int, num_query_heads: int, head_size: int
     print("\nResult:")
     print("  merge_attn_states: PASS")
     print("=" * 100)
+
+
+# ============================================================
+# vLLM 0.34: fp8_reciprocal_scale. A zero output scale must map every
+# output to E4M3 zero instead of NaN (1/0 = inf, x * inf = NaN).
+# ============================================================
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_merge_attn_states_zero_output_scale():
+    device = "cuda"
+    torch.manual_seed(0)
+    num_tokens, num_heads, head_size = 16, 4, 128
+    prefix = torch.randn(num_tokens, num_heads, head_size,
+                         dtype=torch.bfloat16, device=device)
+    suffix = torch.randn_like(prefix)
+    lse = torch.randn(num_heads, num_tokens, dtype=torch.float32,
+                      device=device)
+    output = torch.empty(num_tokens, num_heads, head_size,
+                         dtype=torch.float8_e4m3fn, device=device)
+    zero_scale = torch.zeros((), dtype=torch.float32, device=device)
+
+    torch.ops._C.merge_attn_states(
+        output, None, prefix, lse, suffix, lse, None, zero_scale)
+    torch.cuda.synchronize()
+
+    bytes_out = output.view(torch.uint8)
+    # x * 0 keeps x's sign, so both +0 (0x00) and -0 (0x80) are valid.
+    assert bool(((bytes_out == 0) | (bytes_out == 0x80)).all().item()), (
+        f"zero output_scale must quantize to +/-0, not NaN; got "
+        f"{torch.unique(bytes_out).tolist()}")

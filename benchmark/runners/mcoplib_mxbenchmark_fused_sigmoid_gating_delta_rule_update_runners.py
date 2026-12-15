@@ -40,8 +40,8 @@ class Fused_sigmoid_gating_delta_rule_update_runner(OpBenchmarkBase):
         state.add_summary(
             "Shape",
             (
-                f"mode={self.mode}, B={self.batch_size}, T={self.num_steps}, "
-                f"H={self.num_heads}, K=V={self.head_dim}"
+                f"mode={self.mode} B={self.batch_size} T={self.num_steps} "
+                f"H={self.num_heads} K=V={self.head_dim}"
             ),
         )
 

@@ -1,17 +1,18 @@
 #include "torch_utils.h"
-
 #include <torch/csrc/stable/macros.h>
 #include <torch/csrc/stable/accelerator.h>
 #include <torch/csrc/stable/tensor.h>
 #include <torch/csrc/stable/ops.h>
 #include <torch/headeronly/core/ScalarType.h>
 #include <torch/csrc/stable/device.h>
-#include <c10/cuda/CUDAGuard.h>
 
 #include <cmath>
 #include "cuda_compat.h"
 #include "dispatch_utils.h"
 #include "type_convert.cuh"
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #ifndef USE_ROCM
   #include <cuda_fp8.h>
@@ -141,6 +142,30 @@ __device__ __forceinline__ float warpSum(float val) {
   return val;
 }
 
+// Offset of the 16 elements a lane owns inside a Q tensor of `num_heads`
+// heads.  The default layout is head-major: a head's 512 dims are contiguous.
+// `Q_INTERLEAVED` is FlashMLA's mega-attention layout, 32 chunks of
+// [num_heads, 16] per token, which changes the address only -- lane L still
+// owns dims [16L, 16L+16) of its head either way, so `dim_base` stays the
+// true dim offset and the norm and RoPE below are equally valid in both.
+// What it does change is where the padding heads land: at the tail of every
+// chunk rather than after the live heads.
+template <bool Q_INTERLEAVED>
+__device__ __forceinline__ int64_t qElemOffset(int const tokenIdx,
+                                               int const slotIdx,
+                                               int const laneId,
+                                               int const dim_base,
+                                               int const num_heads) {
+  if constexpr (Q_INTERLEAVED) {
+    return static_cast<int64_t>(tokenIdx) * num_heads * kHeadDim +
+           static_cast<int64_t>(laneId) * num_heads * kElemsPerLane +
+           static_cast<int64_t>(slotIdx) * kElemsPerLane;
+  } else {
+    return (static_cast<int64_t>(tokenIdx) * num_heads + slotIdx) * kHeadDim +
+           dim_base;
+  }
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Per-slot inner pipeline
 // ────────────────────────────────────────────────────────────────────────────
@@ -158,7 +183,17 @@ __device__ __forceinline__ float warpSum(float val) {
 //   slot == kNumHeadsQPadded                    → KV       (RoPE + UE8M0 quant
 //                                                           + paged-cache
 //                                                           insert)
-template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM>
+//
+// `kv_mxfp8` and `apply_q_rope` are grid-uniform, so they stay runtime
+// arguments rather than multiplying every (head count, q-norm, q-layout)
+// instantiation of a kernel whose hot path is the Q branch.  `Q_INTERLEAVED`
+// cannot: it picks the address arithmetic, which has to fold.
+//
+// The three Q knobs are independent.  The mega-attention layer uses
+// Q_INTERLEAVED with both norm and RoPE off, because its attention kernel
+// applies those itself -- not because the layout forbids them.
+template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM,
+          bool Q_INTERLEAVED = false>
 __device__ __forceinline__ void processDeepseekV4Slot(
     uint4 v0, uint4 v1, int const tokenIdx, int const slotIdx,
     int const dim_base, int const laneId, int const num_heads_q,
@@ -166,7 +201,7 @@ __device__ __forceinline__ void processDeepseekV4Slot(
     uint8_t* __restrict__ k_cache, int64_t const* __restrict__ slot_mapping,
     int64_t const* __restrict__ position_ids,
     float const* __restrict__ cos_sin_cache, int const cache_block_size,
-    int const kv_block_stride, bool const kv_mxfp8) {
+    int const kv_block_stride, bool const kv_mxfp8, bool const apply_q_rope) {
   using Converter = vllm::_typeConvert<scalar_t_in>;
   bool const isKV = (slotIdx == kNumHeadsQPadded);
   bool const isPadQ = !isKV && (slotIdx >= num_heads_q);
@@ -176,10 +211,8 @@ __device__ __forceinline__ void processDeepseekV4Slot(
   // zero literal is correct.  Matches the live-Q branch's vectorized store.
   if (isPadQ) {
     scalar_t_in* dst =
-        q_out +
-        (static_cast<int64_t>(tokenIdx) * kNumHeadsQPadded + slotIdx) *
-            kHeadDim +
-        dim_base;
+        q_out + qElemOffset<Q_INTERLEAVED>(tokenIdx, slotIdx, laneId, dim_base,
+                                           kNumHeadsQPadded);
     uint4 const zero4 = {0u, 0u, 0u, 0u};
     *reinterpret_cast<uint4*>(dst) = zero4;
     *reinterpret_cast<uint4*>(dst + 8) = zero4;
@@ -227,7 +260,9 @@ __device__ __forceinline__ void processDeepseekV4Slot(
 
   // ── GPT-J RoPE on dims [NOPE_DIM, HEAD_DIM) ─────────────────────────────
   // All math in fp32.  cos_sin_cache is loaded as fp32 (its native storage).
-  bool const is_rope_lane = dim_base >= kNopeDim;
+  // KV is always rotated; Q only when the caller has not already had it
+  // rotated elsewhere (the mega-attention kernel does its own).
+  bool const is_rope_lane = dim_base >= kNopeDim && (isKV || apply_q_rope);
   if (is_rope_lane) {
     int64_t const pos = position_ids[tokenIdx];
     constexpr int kHalfRope = kRopeDim / 2;
@@ -279,10 +314,8 @@ __device__ __forceinline__ void processDeepseekV4Slot(
           make_float2(elements[8 + 2 * i], elements[8 + 2 * i + 1]));
     }
     scalar_t_in* dst =
-        q_out +
-        (static_cast<int64_t>(tokenIdx) * kNumHeadsQPadded + slotIdx) *
-            kHeadDim +
-        dim_base;
+        q_out + qElemOffset<Q_INTERLEAVED>(tokenIdx, slotIdx, laneId, dim_base,
+                                           kNumHeadsQPadded);
     *reinterpret_cast<uint4*>(dst) = out0;
     *reinterpret_cast<uint4*>(dst + 8) = out1;
   } else {
@@ -396,14 +429,17 @@ __device__ __forceinline__ void processDeepseekV4Slot(
 // `kNumHeadsQPadded` is a template parameter (compile-time constant) so the
 // divisions in the grid math and the KV-sentinel comparison fold to fast
 // constant operations.  The launch wrapper dispatches the runtime value to
-// the matching instantiation.
+// the matching instantiation.  `kNumHeadsQPadded == 0` leaves one slot per
+// token and is the KV-insert-only instantiation, for a Q that is already in
+// the shape its attention kernel wants.
 //
 // With DP padding, q/kv/position_ids can have more rows than slot_mapping.
 // The live-Q and pad-Q branches cover all `num_tokens_full` rows (downstream
 // attention uses them).  The KV branch only inserts the first
 // `num_tokens_insert` tokens (= slot_mapping length) into the paged cache.
 //
-template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM>
+template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM,
+          bool Q_INTERLEAVED>
 __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel(
     scalar_t_in const* __restrict__ q_in,      // [N, num_heads_q,      512]
     scalar_t_in* __restrict__ q_out,           // [N, kNumHeadsQPadded, 512]
@@ -418,12 +454,13 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel(
     int const num_heads_q,        // live Q heads (input layout)
     int const cache_block_size,   // tokens per paged-cache block
     int const kv_block_stride,   // bytes per paged-cache block
-    bool const kv_mxfp8) {      // V4.1 all-dims MXFP8 record
+    bool const kv_mxfp8,          // V4.1 all-dims MXFP8 record
+    bool const apply_q_rope) {    // rotate Q too, not just KV
 #if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
   // BF16 _typeConvert specialization is unavailable on pre-Ampere.  The
   // DeepseekV4 kernel only runs with bf16 inputs in practice, so compile a
   // no-op stub for sm_70/sm_75 to keep multi-arch builds happy.
-  if constexpr (std::is_same_v<scalar_t_in, c10::BFloat16>) {
+  if constexpr (std::is_same_v<scalar_t_in, torch::headeronly::BFloat16>) {
     return;
   } else {
 #endif
@@ -461,20 +498,18 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel(
       if (isKV) {
         src_ptr = kv_in + static_cast<int64_t>(tokenIdx) * kHeadDim + dim_base;
       } else {
-        int64_t const q_row_offset =
-            (static_cast<int64_t>(tokenIdx) * num_heads_q + slotIdx) *
-                kHeadDim +
-            dim_base;
-        src_ptr = q_in + q_row_offset;
+        src_ptr = q_in + qElemOffset<Q_INTERLEAVED>(tokenIdx, slotIdx, laneId,
+                                                    dim_base, num_heads_q);
       }
       v0 = *reinterpret_cast<uint4 const*>(src_ptr);
       v1 = *reinterpret_cast<uint4 const*>(src_ptr + 8);
     }
 
-    processDeepseekV4Slot<scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM>(
+    processDeepseekV4Slot<scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM,
+                          Q_INTERLEAVED>(
         v0, v1, tokenIdx, slotIdx, dim_base, laneId, num_heads_q, eps, q_out,
         k_cache, slot_mapping, position_ids, cos_sin_cache, cache_block_size,
-        kv_block_stride, kv_mxfp8);
+        kv_block_stride, kv_mxfp8, apply_q_rope);
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaTriggerProgrammaticLaunchCompletion();
@@ -494,7 +529,8 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel(
 // Q branch (optional RMSNorm + RoPE, in place) head_slot == num_heads_q
 // KV branch (RoPE + UE8M0 quant + insert)
 //
-template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM>
+template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM,
+          bool Q_INTERLEAVED>
 __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid(
     scalar_t_in const* __restrict__ q_in, scalar_t_in* __restrict__ q_out,
     scalar_t_in const* __restrict__ kv_in, uint8_t* __restrict__ k_cache,
@@ -503,9 +539,9 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid(
     float const* __restrict__ cos_sin_cache, float const eps,
     int const num_tokens_full, int const num_tokens_insert,
     int const num_heads_q, int const cache_block_size,
-    int const kv_block_stride, bool const kv_mxfp8) {
+    int const kv_block_stride, bool const kv_mxfp8, bool const apply_q_rope) {
 #if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
-  if constexpr (std::is_same_v<scalar_t_in, c10::BFloat16>) {
+  if constexpr (std::is_same_v<scalar_t_in, torch::headeronly::BFloat16>) {
     return;
   } else {
 #endif
@@ -533,11 +569,8 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid(
       if (s == kNumHeadsQPadded) {
         src = kv_in + static_cast<int64_t>(tokenIdx) * kHeadDim + dim_base;
       } else {
-        src = q_in +
-              (static_cast<int64_t>(tokenIdx) * num_heads_q +
-               static_cast<int64_t>(s)) *
-                  kHeadDim +
-              dim_base;
+        src = q_in + qElemOffset<Q_INTERLEAVED>(tokenIdx, s, laneId, dim_base,
+                                                num_heads_q);
       }
       va = *reinterpret_cast<uint4 const*>(src);
       vb = *reinterpret_cast<uint4 const*>(src + 8);
@@ -558,10 +591,12 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid(
           load_slot(next_slot, v0_next, v1_next);
         }
 
-        processDeepseekV4Slot<scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM>(
+        processDeepseekV4Slot<scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM,
+                              Q_INTERLEAVED>(
             v0_curr, v1_curr, tokenIdx, curr_slot, dim_base, laneId,
             num_heads_q, eps, q_out, k_cache, slot_mapping, position_ids,
-            cos_sin_cache, cache_block_size, kv_block_stride, kv_mxfp8);
+            cos_sin_cache, cache_block_size, kv_block_stride, kv_mxfp8,
+            apply_q_rope);
 
         // ── Buffer rotation: hand the prefetched LDGs to the next iter.
         v0_curr = v0_next;
@@ -581,14 +616,15 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid(
 // ────────────────────────────────────────────────────────────────────────────
 // Launch wrapper
 // ────────────────────────────────────────────────────────────────────────────
-template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM>
+template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM,
+          bool Q_INTERLEAVED>
 static void launchFusedDeepseekV4Templated(
     scalar_t_in const* q_in, scalar_t_in* q_out, scalar_t_in const* kv_in,
     uint8_t* k_cache, int64_t const* slot_mapping, int64_t const* position_ids,
     float const* cos_sin_cache, float const eps, int const num_tokens_full,
     int const num_tokens_insert, int const num_heads_q,
     int const cache_block_size, int const kv_block_stride, bool const kv_mxfp8,
-    cudaStream_t stream) {
+    bool const apply_q_rope, cudaStream_t stream) {
   constexpr int kBlockSize = 256;
   constexpr int kWarpsPerBlock = kBlockSize / 32;
   int64_t const total_warps =
@@ -608,37 +644,46 @@ static void launchFusedDeepseekV4Templated(
   config.attrs = nullptr;
   config.numAttrs = 0;
 
-  if (num_tokens_full < NUM_TOKEN_CUTOFF) {
-    cudaLaunchKernelEx(&config,
-                       fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel<
-                           scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM>,
-                       q_in, q_out, kv_in, k_cache, slot_mapping, position_ids,
-                       cos_sin_cache, eps, num_tokens_full, num_tokens_insert,
-                       num_heads_q, cache_block_size, kv_block_stride, kv_mxfp8);
+  // The reduced grid pays off by iterating a token's Q heads inside one CTA.
+  // With zero query heads there is nothing to iterate, so one warp per block
+  // would do all the work and the other seven idle; keep the warp-per-slot
+  // grid instead. Only reachable above NUM_TOKEN_CUTOFF tokens in a single
+  // insert, where it is worth ~2x.
+  if (kNumHeadsQPadded == 0 || num_tokens_full < NUM_TOKEN_CUTOFF) {
+    cudaLaunchKernelEx(
+        &config,
+        fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel<
+            scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM, Q_INTERLEAVED>,
+        q_in, q_out, kv_in, k_cache, slot_mapping, position_ids, cos_sin_cache,
+        eps, num_tokens_full, num_tokens_insert, num_heads_q, cache_block_size,
+        kv_block_stride, kv_mxfp8, apply_q_rope);
   } else {
     config.gridDim = dim3(num_tokens_full);
     cudaLaunchKernelEx(
         &config,
         fusedDeepseekV4QNormRopeKVRopeQuantInsertKernelReducedGrid<
-            scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM>,
+            scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM, Q_INTERLEAVED>,
         q_in, q_out, kv_in, k_cache, slot_mapping, position_ids, cos_sin_cache,
         eps, num_tokens_full, num_tokens_insert, num_heads_q, cache_block_size,
-        kv_block_stride, kv_mxfp8);
+        kv_block_stride, kv_mxfp8, apply_q_rope);
   }
 #else
   // ROCm: use standard kernel launch syntax (no PDL/stream serialization)
   // clang-format off
   fusedDeepseekV4QNormRopeKVRopeQuantInsertKernel<
-      scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM>
+      scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM, Q_INTERLEAVED>
       <<<grid, kBlockSize, 0, stream>>>(
           q_in, q_out, kv_in, k_cache, slot_mapping, position_ids,
           cos_sin_cache, eps, num_tokens_full, num_tokens_insert, num_heads_q,
-          cache_block_size, kv_block_stride, kv_mxfp8);
+          cache_block_size, kv_block_stride, kv_mxfp8, apply_q_rope);
 #endif
 }
 
 // Runtime dispatch into one of the precompiled `kNumHeadsQPadded`
-// instantiations.  Supported padded head counts: 8, 16, 32, 64, 128.
+// instantiations.  Supported padded head counts: 8, 16, 32, 64, 128, plus 0
+// for a KV-only launch that writes no Q at all.  `apply_q_norm` and
+// `is_q_interleaved` are template parameters, `apply_q_rope` is not (see
+// processDeepseekV4Slot), so each head count carries four instantiations.
 template <typename scalar_t_in>
 void launchFusedDeepseekV4QNormRopeKVRopeQuantInsert(
     scalar_t_in const* q_in, scalar_t_in* q_out, scalar_t_in const* kv_in,
@@ -647,21 +692,32 @@ void launchFusedDeepseekV4QNormRopeKVRopeQuantInsert(
     int const num_tokens_full, int const num_tokens_insert,
     int const num_heads_q, int const num_heads_q_padded,
     int const cache_block_size, int const kv_block_stride,
-    bool const apply_q_norm, bool const kv_mxfp8, cudaStream_t stream) {
-#define DISPATCH(N)                                                         \
-  case N:                                                                   \
-    if (apply_q_norm) {                                                     \
-      launchFusedDeepseekV4Templated<scalar_t_in, N, true>(                 \
-          q_in, q_out, kv_in, k_cache, slot_mapping, position_ids,          \
-          cos_sin_cache, eps, num_tokens_full, num_tokens_insert,            \
-          num_heads_q, cache_block_size, kv_block_stride, kv_mxfp8, stream);           \
-    } else {                                                                \
-      launchFusedDeepseekV4Templated<scalar_t_in, N, false>(                \
-          q_in, q_out, kv_in, k_cache, slot_mapping, position_ids,          \
-          cos_sin_cache, eps, num_tokens_full, num_tokens_insert,            \
-          num_heads_q, cache_block_size, kv_block_stride, kv_mxfp8, stream);           \
-    }                                                                       \
+    bool const apply_q_norm, bool const kv_mxfp8, bool const apply_q_rope,
+    bool const is_q_interleaved, cudaStream_t stream) {
+#define LAUNCH(N, NORM, INTERLEAVED)                                         \
+  launchFusedDeepseekV4Templated<scalar_t_in, N, NORM, INTERLEAVED>(         \
+      q_in, q_out, kv_in, k_cache, slot_mapping, position_ids, cos_sin_cache, \
+      eps, num_tokens_full, num_tokens_insert, num_heads_q, cache_block_size, \
+      kv_block_stride, kv_mxfp8, apply_q_rope, stream)
+#define DISPATCH(N)                  \
+  case N:                            \
+    if (is_q_interleaved) {          \
+      if (apply_q_norm) {            \
+        LAUNCH(N, true, true);       \
+      } else {                       \
+        LAUNCH(N, false, true);      \
+      }                              \
+    } else if (apply_q_norm) {       \
+      LAUNCH(N, true, false);        \
+    } else {                         \
+      LAUNCH(N, false, false);       \
+    }                                \
     return;
+
+  if (num_heads_q_padded == 0) {
+    LAUNCH(0, false, false);
+    return;
+  }
 
   switch (num_heads_q_padded) {
     DISPATCH(8)
@@ -674,9 +730,10 @@ void launchFusedDeepseekV4QNormRopeKVRopeQuantInsert(
                   "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert: "
                   "unsupported num_heads_q_padded=",
                   num_heads_q_padded,
-                  " (compiled instantiations: 8, 16, 32, 64, 128).");
+                  " (compiled instantiations: 0, 8, 16, 32, 64, 128).");
   }
 #undef DISPATCH
+#undef LAUNCH
 }
 
 template <typename scalar_t_in, bool STORE_Q_FP8, bool STORE_KV_FP8,
@@ -701,7 +758,7 @@ __global__ void fusedDeepseekV4FullCacheKernel(
     int64_t const kv_block_stride,  // bytes per cache block
     int64_t const kv_token_stride) {  // bytes per cache token
 #if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
-  if constexpr (std::is_same_v<scalar_t_in, c10::BFloat16>) {
+  if constexpr (std::is_same_v<scalar_t_in, torch::headeronly::BFloat16>) {
     return;
   } else {
 #endif
@@ -924,6 +981,95 @@ static void launchFullCacheKernel(
 // ────────────────────────────────────────────────────────────────────────────
 // Torch op wrapper
 // ────────────────────────────────────────────────────────────────────────────
+void fused_deepseek_v4_kv_rope_insert(
+    torch::stable::Tensor const& kv, torch::stable::Tensor& k_cache,
+    torch::stable::Tensor const& slot_mapping,
+    torch::stable::Tensor const& position_ids,
+    torch::stable::Tensor const& cos_sin_cache, int64_t cache_block_size,
+    std::optional<torch::stable::Tensor> fp8_scale, bool kv_mxfp8) {
+  DEBUG_TRACE_PARAMS(kv, k_cache, slot_mapping, position_ids, cos_sin_cache,
+                     cache_block_size, fp8_scale, kv_mxfp8);
+  DEBUG_DUMP_PARAMS(kv, k_cache, slot_mapping, position_ids, cos_sin_cache,
+                    cache_block_size, fp8_scale, kv_mxfp8);
+  using torch::headeronly::ScalarType;
+  STD_TORCH_CHECK(kv.device().is_cuda() && kv.is_contiguous() &&
+                      kv.dim() == 2 && kv.size(1) == 512 &&
+                      kv.scalar_type() == ScalarType::BFloat16,
+                  "kv must be contiguous CUDA bfloat16 [tokens, 512]");
+  auto const device = kv.get_device_index();
+  STD_TORCH_CHECK(k_cache.device().is_cuda() &&
+                      k_cache.get_device_index() == device &&
+                      k_cache.dim() == 3 && cache_block_size > 0 &&
+                      k_cache.size(1) == cache_block_size &&
+                      k_cache.stride(2) == 1,
+                  "k_cache must be a paged cache on the KV device");
+  for (auto const* tensor : {&slot_mapping, &position_ids}) {
+    STD_TORCH_CHECK(tensor->device().is_cuda() &&
+                        tensor->get_device_index() == device &&
+                        tensor->scalar_type() == ScalarType::Long &&
+                        tensor->dim() == 1 && tensor->is_contiguous(),
+                    "slots and positions must be contiguous int64 on the KV device");
+  }
+  STD_TORCH_CHECK(position_ids.size(0) == kv.size(0) &&
+                      slot_mapping.size(0) <= kv.size(0),
+                  "positions must match KV rows; slots may omit padded rows");
+  STD_TORCH_CHECK(cos_sin_cache.device().is_cuda() &&
+                      cos_sin_cache.get_device_index() == device &&
+                      cos_sin_cache.scalar_type() == ScalarType::Float &&
+                      cos_sin_cache.dim() == 2 &&
+                      cos_sin_cache.size(1) == 64 && cos_sin_cache.is_contiguous(),
+                  "cos_sin_cache must be contiguous float32 [max_pos, 64]");
+  bool const packed = k_cache.scalar_type() == ScalarType::Byte;
+  bool const fp8 = k_cache.scalar_type() == ScalarType::Float8_e4m3fn;
+  STD_TORCH_CHECK(packed || fp8 ||
+                      k_cache.scalar_type() == ScalarType::BFloat16,
+                  "cache must be uint8, bfloat16 or float8_e4m3fn");
+  STD_TORCH_CHECK(k_cache.size(2) == (packed ? (kv_mxfp8 ? 528 : 584) : 512),
+                  "cache row width does not match its dtype");
+  if (fp8) {
+    STD_TORCH_CHECK(fp8_scale.has_value() && fp8_scale->device().is_cuda() &&
+                        fp8_scale->get_device_index() == device &&
+                        fp8_scale->scalar_type() == ScalarType::Float &&
+                        fp8_scale->numel() == 1,
+                    "fp8 cache requires one float32 KV scale on the KV device");
+  }
+  int const num_tokens = static_cast<int>(slot_mapping.size(0));
+  if (num_tokens == 0) return;
+  const torch::stable::accelerator::DeviceGuard device_guard(device);
+  const cudaStream_t stream = get_current_cuda_stream(device);
+  using scalar_t = torch::headeronly::BFloat16;
+  auto const* input = reinterpret_cast<scalar_t const*>(kv.const_data_ptr());
+  auto* cache = reinterpret_cast<uint8_t*>(k_cache.mutable_data_ptr());
+  auto const* slots = slot_mapping.const_data_ptr<int64_t>();
+  auto const* positions = position_ids.const_data_ptr<int64_t>();
+  auto const* cos_sin = cos_sin_cache.const_data_ptr<float>();
+  // Zero query heads schedules only the existing KV branch, preserving its
+  // RoPE rounding and quantization without allocating any query tensors.
+  if (packed) {
+    // With zero query heads no Q slot is scheduled, so neither Q knob is
+    // reachable: Q_INTERLEAVED picks addressing nothing uses, and apply_q_rope
+    // gates a branch only a Q slot takes (KV is rotated unconditionally).
+    vllm::deepseek_v4_fused_ops::launchFusedDeepseekV4Templated<scalar_t, 0,
+                                                                false, false>(
+        nullptr, nullptr, input, cache, slots, positions, cos_sin, 0.0f,
+        num_tokens, num_tokens, 0, static_cast<int>(cache_block_size),
+        static_cast<int>(k_cache.stride(0)), kv_mxfp8, /*apply_q_rope=*/true,
+        stream);
+  } else if (fp8) {
+    vllm::deepseek_v4_fused_ops::launchFullCacheKernel<scalar_t, false, true>(
+        nullptr, nullptr, 0, 0, input, cache, slots, positions, cos_sin,
+        fp8_scale->const_data_ptr<float>(), nullptr, 0.0f, num_tokens, num_tokens,
+        0, static_cast<int>(cache_block_size), k_cache.stride(0),
+        k_cache.stride(1), false, "fused_deepseek_v4_kv_rope_insert", stream);
+  } else {
+    vllm::deepseek_v4_fused_ops::launchFullCacheKernel<scalar_t, false, false>(
+        nullptr, nullptr, 0, 0, input, cache, slots, positions, cos_sin, nullptr,
+        nullptr, 0.0f, num_tokens, num_tokens, 0, static_cast<int>(cache_block_size),
+        k_cache.stride(0) * 2, k_cache.stride(1) * 2, false,
+        "fused_deepseek_v4_kv_rope_insert", stream);
+  }
+}
+
 torch::stable::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
     torch::stable::Tensor const& q_in,           // [N, num_heads_q, 512] bf16
     torch::stable::Tensor const& kv,             // [N, 512] bf16 (read-only)
@@ -931,8 +1077,15 @@ torch::stable::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
     torch::stable::Tensor const& slot_mapping,   // [N] int64
     torch::stable::Tensor const& position_ids,   // [N] int64
     torch::stable::Tensor const& cos_sin_cache,  // [max_pos, rope_dim] bf16
-    int64_t q_head_padded,                       // padded Q head count for output
-    double eps, int64_t cache_block_size, bool apply_q_norm, bool kv_mxfp8) {
+    int64_t q_head_padded,  // padded Q head count for output, 0 for no Q
+    double eps, int64_t cache_block_size, bool apply_q_norm, bool kv_mxfp8,
+    bool apply_q_rope, bool is_q_interleaved) {
+  DEBUG_TRACE_PARAMS(q_in, kv, k_cache, slot_mapping, position_ids,
+                     cos_sin_cache, q_head_padded, eps, cache_block_size,
+                     apply_q_norm, kv_mxfp8, apply_q_rope, is_q_interleaved);
+  DEBUG_DUMP_PARAMS(q_in, kv, k_cache, slot_mapping, position_ids,
+                    cos_sin_cache, q_head_padded, eps, cache_block_size,
+                    apply_q_norm, kv_mxfp8, apply_q_rope, is_q_interleaved);
   STD_TORCH_CHECK(q_in.device().is_cuda() && q_in.is_contiguous(),
                   "q_in must be contiguous CUDA");
   STD_TORCH_CHECK(kv.device().is_cuda() && kv.is_contiguous(),
@@ -952,8 +1105,11 @@ torch::stable::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
   STD_TORCH_CHECK(kv.dim() == 2 && kv.size(1) == 512, "kv shape [N, 512]");
   STD_TORCH_CHECK(q_in.scalar_type() == kv.scalar_type(),
                   "q_in and kv dtype must match");
-  STD_TORCH_CHECK(q_head_padded >= q_in.size(1),
-                  "q_head_padded must be >= q_in.size(1) (num_heads_q)");
+  // q_head_padded == 0 asks for the KV insert alone: Q is left untouched and
+  // an empty tensor comes back, for a caller whose Q is already in the shape
+  // its attention kernel reads.
+  STD_TORCH_CHECK(q_head_padded == 0 || q_head_padded >= q_in.size(1),
+                  "q_head_padded must be 0 or >= q_in.size(1) (num_heads_q)");
   STD_TORCH_CHECK(k_cache.scalar_type() == torch::headeronly::ScalarType::Byte,
                   "k_cache must be uint8");
   STD_TORCH_CHECK(cos_sin_cache.dim() == 2 && cos_sin_cache.size(1) == 64,
@@ -984,8 +1140,12 @@ torch::stable::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
   // Allocate the padded q output.  The kernel writes every element (live
   // region gets optional RMSNorm+RoPE; pad region gets zeros), so `empty` is
   // safe.
-  auto q_out = torch::stable::new_empty(
-      q_in, {q_in.size(0), q_head_padded, q_in.size(2)}, q_in.scalar_type());
+  auto q_out =
+      q_head_padded == 0
+          ? torch::stable::new_empty(q_in, {int64_t{0}}, q_in.scalar_type())
+          : torch::stable::new_empty(
+                q_in, {q_in.size(0), q_head_padded, q_in.size(2)},
+                q_in.scalar_type());
 
   VLLM_STABLE_DISPATCH_HALF_TYPES(
       q_in.scalar_type(), "fused_deepseek_v4_qnorm_rope_kv_insert", [&] {
@@ -1001,7 +1161,8 @@ torch::stable::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
                 cos_sin_cache.const_data_ptr<float>(), static_cast<float>(eps),
                 num_tokens_full, num_tokens_insert, num_heads_q,
                 num_heads_q_padded, cache_block_size_i, kv_block_stride,
-                apply_q_norm, kv_mxfp8, stream);
+                apply_q_norm, kv_mxfp8, apply_q_rope, is_q_interleaved,
+                stream);
       });
   return q_out;
 }
@@ -1238,7 +1399,7 @@ __global__ void fusedDeepseekV4QNormRopeKVRopeInt8InsertKernel(
     int const num_heads_q, int const cache_block_size,
     int const kv_block_stride) {
 #if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
-  if constexpr (std::is_same_v<scalar_t_in, c10::BFloat16>) {
+  if constexpr (std::is_same_v<scalar_t_in, torch::headeronly::BFloat16>) {
     return;
   } else {
 #endif
@@ -1337,7 +1498,7 @@ void launchFusedDeepseekV4QNormRopeKVRopeInt8Insert(
     DISPATCH_INT8(64)
     DISPATCH_INT8(128)
     default:
-      TORCH_CHECK(false,
+      STD_TORCH_CHECK(false,
                   "fused_deepseek_v4_qnorm_rope_kv_rope_int8_insert: "
                   "unsupported num_heads_q_padded=",
                   num_heads_q_padded,
@@ -1349,70 +1510,73 @@ void launchFusedDeepseekV4QNormRopeKVRopeInt8Insert(
 }  // namespace deepseek_v4_int8_ops
 }  // namespace vllm
 
-torch::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_int8_insert(
-    const torch::Tensor& q_in,           // [N, num_heads_q, 512] bf16
-    const torch::Tensor& kv,             // [N, 512] bf16 (read-only)
-    torch::Tensor& k_cache,              // [num_blocks, block_bytes] uint8
-    const torch::Tensor& slot_mapping,   // [N] int64
-    const torch::Tensor& position_ids,   // [N] int64
-    const torch::Tensor& cos_sin_cache,  // [max_pos, rope_dim] bf16
+torch::stable::Tensor fused_deepseek_v4_qnorm_rope_kv_rope_int8_insert(
+    const torch::stable::Tensor& q_in,           // [N, num_heads_q, 512] bf16
+    const torch::stable::Tensor& kv,             // [N, 512] bf16 (read-only)
+    torch::stable::Tensor& k_cache,              // [num_blocks, block_bytes] uint8
+    const torch::stable::Tensor& slot_mapping,   // [N] int64
+    const torch::stable::Tensor& position_ids,   // [N] int64
+    const torch::stable::Tensor& cos_sin_cache,  // [max_pos, rope_dim] bf16
     int64_t q_head_padded, double eps, int64_t cache_block_size) {
-  TORCH_CHECK(q_in.is_cuda() && q_in.is_contiguous(),
+  DEBUG_TRACE_PARAMS(q_in, kv, k_cache, slot_mapping, position_ids,
+                     cos_sin_cache, q_head_padded, eps, cache_block_size);
+  DEBUG_DUMP_PARAMS(q_in, kv, k_cache, slot_mapping, position_ids,
+                    cos_sin_cache, q_head_padded, eps, cache_block_size);
+  STD_TORCH_CHECK(q_in.is_cuda() && q_in.is_contiguous(),
                   "q_in must be contiguous CUDA");
-  TORCH_CHECK(kv.is_cuda() && kv.is_contiguous(),
+  STD_TORCH_CHECK(kv.is_cuda() && kv.is_contiguous(),
                   "kv must be contiguous CUDA");
-  TORCH_CHECK(k_cache.is_cuda(), "k_cache must be CUDA");
-  TORCH_CHECK(slot_mapping.is_cuda() &&
-                      slot_mapping.scalar_type() == torch::kLong,
+  STD_TORCH_CHECK(k_cache.is_cuda(), "k_cache must be CUDA");
+  STD_TORCH_CHECK(slot_mapping.is_cuda() &&
+                      slot_mapping.scalar_type() == torch::headeronly::ScalarType::Long,
                   "slot_mapping must be int64 CUDA");
-  TORCH_CHECK(position_ids.is_cuda() &&
-                      position_ids.scalar_type() == torch::kLong,
+  STD_TORCH_CHECK(position_ids.is_cuda() &&
+                      position_ids.scalar_type() == torch::headeronly::ScalarType::Long,
                   "position_ids must be int64 CUDA");
-  TORCH_CHECK(cos_sin_cache.is_cuda(), "cos_sin_cache must be CUDA");
-  TORCH_CHECK(q_in.dim() == 3 && q_in.size(2) == 512,
+  STD_TORCH_CHECK(cos_sin_cache.is_cuda(), "cos_sin_cache must be CUDA");
+  STD_TORCH_CHECK(q_in.dim() == 3 && q_in.size(2) == 512,
                   "q_in shape [N, num_heads_q, 512]");
-  TORCH_CHECK(kv.dim() == 2 && kv.size(1) == 512, "kv shape [N, 512]");
-  TORCH_CHECK(q_in.scalar_type() == kv.scalar_type(),
+  STD_TORCH_CHECK(kv.dim() == 2 && kv.size(1) == 512, "kv shape [N, 512]");
+  STD_TORCH_CHECK(q_in.scalar_type() == kv.scalar_type(),
                   "q_in and kv dtype must match");
-  TORCH_CHECK(q_head_padded >= q_in.size(1),
+  STD_TORCH_CHECK(q_head_padded >= q_in.size(1),
                   "q_head_padded must be >= q_in.size(1) (num_heads_q)");
-  TORCH_CHECK(k_cache.scalar_type() == torch::kByte,
+  STD_TORCH_CHECK(k_cache.scalar_type() == torch::headeronly::ScalarType::Byte,
                   "k_cache must be uint8");
-  TORCH_CHECK(cos_sin_cache.dim() == 2 && cos_sin_cache.size(1) == 64,
+  STD_TORCH_CHECK(cos_sin_cache.dim() == 2 && cos_sin_cache.size(1) == 64,
                   "cos_sin_cache shape [max_pos, 64]");
-  TORCH_CHECK(cos_sin_cache.scalar_type() == torch::kFloat,
+  STD_TORCH_CHECK(cos_sin_cache.scalar_type() == torch::headeronly::ScalarType::Float,
                   "cos_sin_cache must be float32");
 
   int const num_tokens_full = static_cast<int>(q_in.size(0));
   int const num_tokens_insert = static_cast<int>(slot_mapping.size(0));
-  TORCH_CHECK(static_cast<int>(kv.size(0)) == num_tokens_full &&
+  STD_TORCH_CHECK(static_cast<int>(kv.size(0)) == num_tokens_full &&
                       static_cast<int>(position_ids.size(0)) == num_tokens_full,
                   "q/kv/position_ids row counts must match");
-  TORCH_CHECK(num_tokens_insert <= num_tokens_full,
+  STD_TORCH_CHECK(num_tokens_insert <= num_tokens_full,
                   "slot_mapping must not exceed q row count");
   int const num_heads_q = static_cast<int>(q_in.size(1));
   int const num_heads_q_padded = static_cast<int>(q_head_padded);
   int const cache_block_size_i = static_cast<int>(cache_block_size);
   int const kv_block_stride = static_cast<int>(k_cache.stride(0));
 
-  const at::cuda::CUDAGuard device_guard(q_in.device().index());
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(q_in.device().index()).stream();
+  const torch::stable::accelerator::DeviceGuard device_guard(q_in.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream(q_in.get_device_index());
 
-  auto q_out = torch::empty(
-      {q_in.size(0), q_head_padded, q_in.size(2)}, q_in.options());
+  auto q_out = torch::stable::new_empty(q_in, {q_in.size(0), q_head_padded, q_in.size(2)});
 
   VLLM_DISPATCH_HALF_TYPES(
       q_in.scalar_type(), "fused_deepseek_v4_qnorm_rope_kv_rope_int8_insert", [&] {
         using qkv_scalar_t = scalar_t;
         vllm::deepseek_v4_int8_ops::
             launchFusedDeepseekV4QNormRopeKVRopeInt8Insert<qkv_scalar_t>(
-                reinterpret_cast<qkv_scalar_t const*>(q_in.data_ptr()),
-                reinterpret_cast<qkv_scalar_t*>(q_out.data_ptr()),
-                reinterpret_cast<qkv_scalar_t const*>(kv.data_ptr()),
-                reinterpret_cast<uint8_t*>(k_cache.data_ptr()),
-                slot_mapping.data_ptr<int64_t>(),
-                position_ids.data_ptr<int64_t>(),
-                cos_sin_cache.data_ptr<float>(), static_cast<float>(eps),
+                reinterpret_cast<qkv_scalar_t const*>(q_in.mutable_data_ptr()),
+                reinterpret_cast<qkv_scalar_t*>(q_out.mutable_data_ptr()),
+                reinterpret_cast<qkv_scalar_t const*>(kv.mutable_data_ptr()),
+                reinterpret_cast<uint8_t*>(k_cache.mutable_data_ptr()),
+                slot_mapping.mutable_data_ptr<int64_t>(),
+                position_ids.mutable_data_ptr<int64_t>(),
+                cos_sin_cache.mutable_data_ptr<float>(), static_cast<float>(eps),
                 num_tokens_full, num_tokens_insert, num_heads_q,
                 num_heads_q_padded, cache_block_size_i, kv_block_stride,
                 stream);
@@ -1431,6 +1595,10 @@ void fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_bf16_insert(
     torch::stable::Tensor const& position_ids,   // [N] int64
     torch::stable::Tensor const& cos_sin_cache,  // [max_pos, 64] float32
     double eps, int64_t cache_block_size, bool apply_q_norm) {
+  DEBUG_TRACE_PARAMS(q, kv, k_cache, slot_mapping, position_ids, cos_sin_cache,
+                     eps, cache_block_size, apply_q_norm);
+  DEBUG_DUMP_PARAMS(q, kv, k_cache, slot_mapping, position_ids, cos_sin_cache,
+                    eps, cache_block_size, apply_q_norm);
   using torch::headeronly::ScalarType;
   STD_TORCH_CHECK(q.device().is_cuda() && q.is_contiguous(),
                   "q must be contiguous CUDA");
@@ -1505,6 +1673,12 @@ void fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
     torch::stable::Tensor const& fp8_scale,        // scalar float32 (KV scale)
     torch::stable::Tensor const& q_fp8_scale_inv,  // scalar float32 (1 / Q scale)
     double eps, int64_t cache_block_size, bool apply_q_norm) {
+  DEBUG_TRACE_PARAMS(q, kv, q_fp8, k_cache, slot_mapping, position_ids,
+                     cos_sin_cache, fp8_scale, q_fp8_scale_inv, eps,
+                     cache_block_size, apply_q_norm);
+  DEBUG_DUMP_PARAMS(q, kv, q_fp8, k_cache, slot_mapping, position_ids,
+                    cos_sin_cache, fp8_scale, q_fp8_scale_inv, eps,
+                    cache_block_size, apply_q_norm);
   using torch::headeronly::ScalarType;
   STD_TORCH_CHECK(q.device().is_cuda() && q.is_contiguous(),
                   "q must be contiguous CUDA");
@@ -1582,4 +1756,428 @@ void fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
             "fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert",
             stream);
       });
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// INT8 per-group (32-dim) SWA insert (Metax-added)
+// ════════════════════════════════════════════════════════════════════════════
+//
+// Fork of the 64-dim INT8 kernel above with a FINER quant granularity AND
+// FULL-HEAD coverage: the ENTIRE 512-dim head (NoPE 448 + RoPE 64) is
+// quantized to int8 in groups of 32 dims (16 groups over 512 dims), each
+// group carrying one fp32 scale (symmetric, scale = absmax/127, RNE, clamp to
+// [-127,127]).  The RoPE plane is GPT-J rotated FIRST, then quantized like the
+// NoPE plane.  Every other quant format (UE8M0 FP8 and the 64-dim INT8 path)
+// is left byte-for-byte untouched — this path has its own op, its own cache
+// byte layout, and its own namespace, so the formats stay fully decoupled.
+//
+// Per-token cache byte layout (uint8 addressed):
+//   [0,       512)  int8   NoPE + rotated RoPE (16 groups of 32) -> kTokenDataBytes
+//   trailer:        16 x fp32 group scales                       -> kScaleBytesPerToken
+//   total per token: 512 + 64 = 576 bytes.
+//
+// Lane mapping is inherited from the FP8/INT8-64 kernels: 32 lanes, 16 fp32
+// elems/lane, 16 elems * 32 lanes = 512 = HEAD_DIM.  A 32-dim quant group is
+// therefore exactly TWO consecutive lanes (2 * 16 = 32), giving 16 groups over
+// all 32 lanes.  NoPE (448) is covered by lanes 0..27; RoPE (64) by lanes
+// 28..31 (already rotated).  The absmax reduction runs over each 2-lane group
+// (`warp2MaxAbs`), and the even lane of each pair (laneId % 2 == 0, all 16
+// groups) writes that group's fp32 scale at index laneId/2.
+namespace vllm {
+namespace deepseek_v4_int8_g32_ops {
+
+constexpr int kHeadDim = 512;
+constexpr int kRopeDim = 64;
+constexpr int kNopeDim = kHeadDim - kRopeDim;             // 448
+constexpr int kQuantBlock = 32;                           // 32-dim groups
+// Full-head int8 quant: NoPE + RoPE are ALL quantized to int8 (16 groups of
+// 32 dims over the whole 512-dim head), one fp32 scale per group.
+constexpr int kNumQuantBlocks = kHeadDim / kQuantBlock;   // 16
+constexpr int kScaleBytesPerToken = kNumQuantBlocks * 4;  // 64 (fp32 x 16)
+constexpr int kTokenDataBytes = kHeadDim;                 // 512 (all int8)
+
+constexpr int kNumLanes = 32;
+constexpr int kElemsPerLane = kHeadDim / kNumLanes;  // 16
+
+// Reduce absolute max across each 2-consecutive-lane group (a 32-dim group).
+__device__ __forceinline__ float warp2MaxAbs(float val) {
+  float peer = __shfl_xor_sync(FINAL_MASK, val, 1);
+  return fmaxf(val, peer);
+}
+
+template <typename T>
+__device__ __forceinline__ float warpSumInt8G32(float val) {
+#pragma unroll
+  for (int mask = 16; mask > 0; mask >>= 1) {
+    val += __shfl_xor_sync(FINAL_MASK, val, mask, 32);
+  }
+  return val;
+}
+
+// Same slot layout as processDeepseekV4Slot: live-Q / pad-Q / KV.
+template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM>
+__device__ __forceinline__ void processDeepseekV4SlotInt8G32(
+    uint4 v0, uint4 v1, int const tokenIdx, int const slotIdx,
+    int const dim_base, int const laneId, int const num_heads_q,
+    float const eps, scalar_t_in* __restrict__ q_out,
+    uint8_t* __restrict__ k_cache, int64_t const* __restrict__ slot_mapping,
+    int64_t const* __restrict__ position_ids,
+    float const* __restrict__ cos_sin_cache, int const cache_block_size,
+    int const kv_block_stride) {
+  using Converter = vllm::_typeConvert<scalar_t_in>;
+  bool const isKV = (slotIdx == kNumHeadsQPadded);
+  bool const isPadQ = !isKV && (slotIdx >= num_heads_q);
+
+  if (isPadQ) {
+    scalar_t_in* dst =
+        q_out +
+        (static_cast<int64_t>(tokenIdx) * kNumHeadsQPadded + slotIdx) *
+            kHeadDim +
+        dim_base;
+    uint4 const zero4 = {0u, 0u, 0u, 0u};
+    *reinterpret_cast<uint4*>(dst) = zero4;
+    *reinterpret_cast<uint4*>(dst + 8) = zero4;
+    return;
+  }
+
+  float elements[kElemsPerLane];
+  {
+    typename Converter::packed_hip_type const* p0 =
+        reinterpret_cast<typename Converter::packed_hip_type const*>(&v0);
+    typename Converter::packed_hip_type const* p1 =
+        reinterpret_cast<typename Converter::packed_hip_type const*>(&v1);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      float2 f2 = Converter::convert(p0[i]);
+      elements[2 * i] = f2.x;
+      elements[2 * i + 1] = f2.y;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      float2 f2 = Converter::convert(p1[i]);
+      elements[8 + 2 * i] = f2.x;
+      elements[8 + 2 * i + 1] = f2.y;
+    }
+  }
+
+
+  if (!isKV && APPLY_Q_NORM) {
+    float sumOfSquares = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kElemsPerLane; i++) {
+      sumOfSquares += elements[i] * elements[i];
+    }
+    sumOfSquares = warpSumInt8G32<float>(sumOfSquares);
+    float const rms_rcp =
+        rsqrtf(sumOfSquares / static_cast<float>(kHeadDim) + eps);
+#pragma unroll
+    for (int i = 0; i < kElemsPerLane; i++) {
+      elements[i] = elements[i] * rms_rcp;
+    }
+  }
+
+  bool const is_rope_lane = dim_base >= kNopeDim;
+  if (is_rope_lane) {
+    int64_t const pos = position_ids[tokenIdx];
+    constexpr int kHalfRope = kRopeDim / 2;
+    float const* cos_ptr = cos_sin_cache + pos * kRopeDim;
+    float const* sin_ptr = cos_ptr + kHalfRope;
+
+    int const rope_local_base = dim_base - kNopeDim;
+    int const half_base = rope_local_base >> 1;
+
+    float4 const c0 = *reinterpret_cast<float4 const*>(cos_ptr + half_base);
+    float4 const c1 = *reinterpret_cast<float4 const*>(cos_ptr + half_base + 4);
+    float4 const s0 = *reinterpret_cast<float4 const*>(sin_ptr + half_base);
+    float4 const s1 = *reinterpret_cast<float4 const*>(sin_ptr + half_base + 4);
+    float const cos_arr[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+    float const sin_arr[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+
+#pragma unroll
+    for (int p = 0; p < kElemsPerLane / 2; p++) {
+      float const x_even = elements[2 * p];
+      float const x_odd = elements[2 * p + 1];
+      elements[2 * p] = x_even * cos_arr[p] - x_odd * sin_arr[p];
+      elements[2 * p + 1] = x_even * sin_arr[p] + x_odd * cos_arr[p];
+    }
+  }
+
+  if (!isKV) {
+    uint4 out0, out1;
+    typename Converter::packed_hip_type* po0 =
+        reinterpret_cast<typename Converter::packed_hip_type*>(&out0);
+    typename Converter::packed_hip_type* po1 =
+        reinterpret_cast<typename Converter::packed_hip_type*>(&out1);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      po0[i] =
+          Converter::convert(make_float2(elements[2 * i], elements[2 * i + 1]));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      po1[i] = Converter::convert(
+          make_float2(elements[8 + 2 * i], elements[8 + 2 * i + 1]));
+    }
+    scalar_t_in* dst =
+        q_out +
+        (static_cast<int64_t>(tokenIdx) * kNumHeadsQPadded + slotIdx) *
+            kHeadDim +
+        dim_base;
+    *reinterpret_cast<uint4*>(dst) = out0;
+    *reinterpret_cast<uint4*>(dst + 8) = out1;
+  } else {
+    int64_t const slot_id = slot_mapping[tokenIdx];
+    if (slot_id >= 0) {
+      int64_t const block_idx = slot_id / cache_block_size;
+      int64_t const pos_in_block = slot_id % cache_block_size;
+      uint8_t* block_base =
+          k_cache + block_idx * static_cast<int64_t>(kv_block_stride);
+      uint8_t* token_int8_ptr = block_base + pos_in_block * kTokenDataBytes;
+      uint8_t* token_scale_ptr =
+          block_base +
+          static_cast<int64_t>(cache_block_size) * kTokenDataBytes +
+          pos_in_block * kScaleBytesPerToken;
+
+      // Full-head int8 quant: every lane (NoPE lanes 0..27 and RoPE lanes
+      // 28..31, the RoPE ones already rotated above) quantizes its 16 elems.
+      // A 32-dim group == 2 consecutive lanes; there are 16 groups over 512
+      // dims, so all 32 lanes participate.
+      float local_absmax = 0.0f;
+#pragma unroll
+      for (int i = 0; i < kElemsPerLane; i++) {
+        local_absmax = fmaxf(local_absmax, fabsf(elements[i]));
+      }
+      float const absmax = fmaxf(warp2MaxAbs(local_absmax), 1e-4f);
+      float const scale = absmax / 127.0f;
+      float const inv_scale = 127.0f / absmax;
+
+      uint8_t out_bytes[kElemsPerLane];
+#pragma unroll
+      for (int i = 0; i < kElemsPerLane; i++) {
+        float scaled = roundf(elements[i] * inv_scale);
+        scaled = fminf(fmaxf(scaled, -127.0f), 127.0f);
+        out_bytes[i] = static_cast<uint8_t>(static_cast<int8_t>(scaled));
+      }
+      *reinterpret_cast<uint4*>(token_int8_ptr + dim_base) =
+          *reinterpret_cast<uint4 const*>(out_bytes);
+
+      // Even lane of each 2-lane group writes the group's fp32 scale.
+      // 16 groups over the full head at index laneId/2 (laneId 0..31).
+      if ((laneId & 1) == 0 && laneId < kNumLanes) {
+        int const q_block_idx = laneId >> 1;
+        *reinterpret_cast<float*>(token_scale_ptr + q_block_idx * 4) = scale;
+      }
+    }
+  }
+}
+
+template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM>
+__global__ void fusedDeepseekV4QNormRopeKVRopeInt8G32InsertKernel(
+    scalar_t_in const* __restrict__ q_in, scalar_t_in* __restrict__ q_out,
+    scalar_t_in const* __restrict__ kv_in, uint8_t* __restrict__ k_cache,
+    int64_t const* __restrict__ slot_mapping,
+    int64_t const* __restrict__ position_ids,
+    float const* __restrict__ cos_sin_cache, float const eps,
+    int const num_tokens_full, int const num_tokens_insert,
+    int const num_heads_q, int const cache_block_size,
+    int const kv_block_stride) {
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
+  if constexpr (std::is_same_v<scalar_t_in, torch::headeronly::BFloat16>) {
+    return;
+  } else {
+#endif
+    int const warpsPerBlock = blockDim.x / 32;
+    int const warpId = threadIdx.x / 32;
+    int const laneId = threadIdx.x % 32;
+    int const globalWarpIdx = blockIdx.x * warpsPerBlock + warpId;
+
+    constexpr int kTotalSlotsPerToken = kNumHeadsQPadded + 1;
+    int const tokenIdx = globalWarpIdx / kTotalSlotsPerToken;
+    int const slotIdx = globalWarpIdx % kTotalSlotsPerToken;
+    if (tokenIdx >= num_tokens_full) return;
+
+    bool const isKV = (slotIdx == kNumHeadsQPadded);
+    bool const isPadQ = !isKV && (slotIdx >= num_heads_q);
+    if (isKV && tokenIdx >= num_tokens_insert) return;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+
+    int const dim_base = laneId * kElemsPerLane;
+
+    uint4 v0, v1;
+    if (!isPadQ) {
+      scalar_t_in const* src_ptr;
+      if (isKV) {
+        src_ptr = kv_in + static_cast<int64_t>(tokenIdx) * kHeadDim + dim_base;
+      } else {
+        int64_t const q_row_offset =
+            (static_cast<int64_t>(tokenIdx) * num_heads_q + slotIdx) *
+                kHeadDim +
+            dim_base;
+        src_ptr = q_in + q_row_offset;
+      }
+      v0 = *reinterpret_cast<uint4 const*>(src_ptr);
+      v1 = *reinterpret_cast<uint4 const*>(src_ptr + 8);
+    }
+
+    processDeepseekV4SlotInt8G32<scalar_t_in, kNumHeadsQPadded, APPLY_Q_NORM>(
+        v0, v1, tokenIdx, slotIdx, dim_base, laneId, num_heads_q, eps, q_out,
+        k_cache, slot_mapping, position_ids, cos_sin_cache, cache_block_size,
+        kv_block_stride);
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800) && !defined(USE_ROCM)
+  }
+#endif
+}
+
+template <typename scalar_t_in, int kNumHeadsQPadded, bool APPLY_Q_NORM>
+static void launchFusedDeepseekV4Int8G32Templated(
+    scalar_t_in const* q_in, scalar_t_in* q_out, scalar_t_in const* kv_in,
+    uint8_t* k_cache, int64_t const* slot_mapping, int64_t const* position_ids,
+    float const* cos_sin_cache, float const eps, int const num_tokens_full,
+    int const num_tokens_insert, int const num_heads_q,
+    int const cache_block_size, int const kv_block_stride,
+    cudaStream_t stream) {
+  // Regime-adaptive block size: when there are few real Q heads the grid is
+  // small and KV/pad-Q traffic dominates, so a smaller block (more resident
+  // blocks per AP) hides latency better; with many heads the larger block
+  // sustains peak throughput. Kernel reads warpsPerBlock from blockDim.x, so a
+  // runtime block size is safe.
+  int const kBlockSize = (num_heads_q <= 8) ? 128 : 256;
+  int const kWarpsPerBlock = kBlockSize / 32;
+  int64_t const total_warps =
+      static_cast<int64_t>(num_tokens_full) * (kNumHeadsQPadded + 1);
+  int const grid =
+      static_cast<int>((total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock);
+
+  fusedDeepseekV4QNormRopeKVRopeInt8G32InsertKernel<scalar_t_in,
+                                                    kNumHeadsQPadded, APPLY_Q_NORM>
+      <<<grid, kBlockSize, 0, stream>>>(
+          q_in, q_out, kv_in, k_cache, slot_mapping, position_ids,
+          cos_sin_cache, eps, num_tokens_full, num_tokens_insert, num_heads_q,
+          cache_block_size, kv_block_stride);
+}
+
+template <typename scalar_t_in>
+void launchFusedDeepseekV4QNormRopeKVRopeInt8G32Insert(
+    scalar_t_in const* q_in, scalar_t_in* q_out, scalar_t_in const* kv_in,
+    uint8_t* k_cache, int64_t const* slot_mapping,
+    int64_t const* position_ids, float const* cos_sin_cache, float const eps,
+    int const num_tokens_full, int const num_tokens_insert,
+    int const num_heads_q, int const num_heads_q_padded,
+    int const cache_block_size, int const kv_block_stride, bool const apply_q_norm,
+    cudaStream_t stream) {
+
+#define DISPATCH_INT8_G32(N)                                                 \
+  case N:                                                                    \
+    if (apply_q_norm) {                                                      \
+      launchFusedDeepseekV4Int8G32Templated<scalar_t_in, N, true>(           \
+          q_in, q_out, kv_in, k_cache, slot_mapping, position_ids,           \
+          cos_sin_cache, eps, num_tokens_full, num_tokens_insert,             \
+          num_heads_q, cache_block_size, kv_block_stride, stream);            \
+    } else {                                                                 \
+      launchFusedDeepseekV4Int8G32Templated<scalar_t_in, N, false>(          \
+          q_in, q_out, kv_in, k_cache, slot_mapping, position_ids,           \
+          cos_sin_cache, eps, num_tokens_full, num_tokens_insert,             \
+          num_heads_q, cache_block_size, kv_block_stride, stream);            \
+    }                                                                        \
+    return;
+
+  switch (num_heads_q_padded) {
+    DISPATCH_INT8_G32(8)
+    DISPATCH_INT8_G32(16)
+    DISPATCH_INT8_G32(32)
+    DISPATCH_INT8_G32(64)
+    DISPATCH_INT8_G32(128)
+    default:
+      STD_TORCH_CHECK(false,
+                  "fused_deepseek_v41_qnorm_rope_kv_rope_int8_insert: "
+                  "unsupported num_heads_q_padded=",
+                  num_heads_q_padded,
+                  " (compiled instantiations: 8, 16, 32, 64, 128).");
+  }
+#undef DISPATCH_INT8_G32
+}
+
+}  // namespace deepseek_v4_int8_g32_ops
+}  // namespace vllm
+
+torch::stable::Tensor fused_deepseek_v41_qnorm_rope_kv_rope_int8_insert(
+    const torch::stable::Tensor& q_in,           // [N, num_heads_q, 512] bf16
+    const torch::stable::Tensor& kv,             // [N, 512] bf16 (read-only)
+    torch::stable::Tensor& k_cache,
+    const torch::stable::Tensor& slot_mapping,   // [N] int64
+    const torch::stable::Tensor& position_ids,   // [N] int64
+    const torch::stable::Tensor& cos_sin_cache,  // [max_pos, rope_dim] fp32
+    int64_t q_head_padded, double eps, int64_t cache_block_size, bool apply_q_norm) {
+  DEBUG_TRACE_PARAMS(q_in, kv, k_cache, slot_mapping, position_ids, cos_sin_cache, q_head_padded, eps, cache_block_size, apply_q_norm);
+  DEBUG_DUMP_PARAMS(q_in, kv, k_cache, slot_mapping, position_ids, cos_sin_cache, q_head_padded, eps, cache_block_size, apply_q_norm);
+  STD_TORCH_CHECK(q_in.is_cuda() && q_in.is_contiguous(),
+                  "q_in must be contiguous CUDA");
+  STD_TORCH_CHECK(kv.is_cuda() && kv.is_contiguous(),
+                  "kv must be contiguous CUDA");
+  STD_TORCH_CHECK(k_cache.is_cuda(), "k_cache must be CUDA");
+  STD_TORCH_CHECK(slot_mapping.is_cuda() &&
+                      slot_mapping.scalar_type() == torch::headeronly::ScalarType::Long,
+                  "slot_mapping must be int64 CUDA");
+  STD_TORCH_CHECK(position_ids.is_cuda() &&
+                      position_ids.scalar_type() == torch::headeronly::ScalarType::Long,
+                  "position_ids must be int64 CUDA");
+  STD_TORCH_CHECK(cos_sin_cache.is_cuda(), "cos_sin_cache must be CUDA");
+  STD_TORCH_CHECK(q_in.dim() == 3 && q_in.size(2) == 512,
+                  "q_in shape [N, num_heads_q, 512]");
+  STD_TORCH_CHECK(kv.dim() == 2 && kv.size(1) == 512, "kv shape [N, 512]");
+  STD_TORCH_CHECK(q_in.scalar_type() == kv.scalar_type(),
+                  "q_in and kv dtype must match");
+  STD_TORCH_CHECK(q_head_padded >= q_in.size(1),
+                  "q_head_padded must be >= q_in.size(1) (num_heads_q)");
+  STD_TORCH_CHECK(k_cache.scalar_type() == torch::headeronly::ScalarType::Char,
+                  "k_cache must be int8 (per-token: 512 int8 codes + 16 fp32 "
+                  "group scales, 32 dims/group)");
+  STD_TORCH_CHECK(cos_sin_cache.dim() == 2 && cos_sin_cache.size(1) == 64,
+                  "cos_sin_cache shape [max_pos, 64]");
+  STD_TORCH_CHECK(cos_sin_cache.scalar_type() == torch::headeronly::ScalarType::Float,
+                  "cos_sin_cache must be float32");
+
+  int const num_tokens_full = static_cast<int>(q_in.size(0));
+  int const num_tokens_insert = static_cast<int>(slot_mapping.size(0));
+  STD_TORCH_CHECK(static_cast<int>(kv.size(0)) == num_tokens_full &&
+                      static_cast<int>(position_ids.size(0)) == num_tokens_full,
+                  "q/kv/position_ids row counts must match");
+  STD_TORCH_CHECK(num_tokens_insert <= num_tokens_full,
+                  "slot_mapping must not exceed q row count");
+  int const num_heads_q = static_cast<int>(q_in.size(1));
+  int const num_heads_q_padded = static_cast<int>(q_head_padded);
+  int const cache_block_size_i = static_cast<int>(cache_block_size);
+  int const kv_block_stride = static_cast<int>(k_cache.stride(0));
+
+  const torch::stable::accelerator::DeviceGuard device_guard(q_in.get_device_index());
+  const cudaStream_t stream =
+      get_current_cuda_stream(q_in.get_device_index());
+
+  auto q_out = torch::stable::new_empty(q_in, {q_in.size(0), q_head_padded, q_in.size(2)});
+
+  VLLM_DISPATCH_HALF_TYPES(
+      q_in.scalar_type(),
+      "fused_deepseek_v41_qnorm_rope_kv_rope_int8_insert", [&] {
+        using qkv_scalar_t = scalar_t;
+        vllm::deepseek_v4_int8_g32_ops::
+            launchFusedDeepseekV4QNormRopeKVRopeInt8G32Insert<qkv_scalar_t>(
+                reinterpret_cast<qkv_scalar_t const*>(q_in.mutable_data_ptr()),
+                reinterpret_cast<qkv_scalar_t*>(q_out.mutable_data_ptr()),
+                reinterpret_cast<qkv_scalar_t const*>(kv.mutable_data_ptr()),
+                reinterpret_cast<uint8_t*>(k_cache.mutable_data_ptr<int8_t>()),
+                slot_mapping.mutable_data_ptr<int64_t>(),
+                position_ids.mutable_data_ptr<int64_t>(),
+                cos_sin_cache.mutable_data_ptr<float>(), static_cast<float>(eps),
+                num_tokens_full, num_tokens_insert, num_heads_q,
+                num_heads_q_padded, cache_block_size_i, kv_block_stride, apply_q_norm,
+                stream);
+      });
+  return q_out;
 }

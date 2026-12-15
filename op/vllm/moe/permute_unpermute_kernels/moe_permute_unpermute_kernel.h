@@ -2,8 +2,8 @@
 // reference from tensorrt_llm moe kernel implementation archive in
 // https://github.com/BBuf/tensorrt-llm-moe/tree/master
 
-#include <ATen/core/Tensor.h>
-#include <torch/types.h>
+#include <torch/csrc/stable/tensor.h>
+
 
 namespace mcoplib_moe_detail {
 
@@ -24,13 +24,13 @@ struct alignas(16) AlignedArray {
 #include "moe/permute_unpermute_kernels/dispatch.h"
 
 template <typename T>
-inline T* get_ptr(torch::Tensor& t) {
-  return reinterpret_cast<T*>(t.data_ptr());
+inline T* get_ptr(torch::stable::Tensor& t) {
+  return reinterpret_cast<T*>(t.mutable_data_ptr());
 }
 
 template <typename T>
-inline const T* get_ptr(const torch::Tensor& t) {
-  return reinterpret_cast<const T*>(t.data_ptr());
+inline const T* get_ptr(const torch::stable::Tensor& t) {
+  return reinterpret_cast<const T*>(t.mutable_data_ptr());
 }
 
 class MacaKeyValueSorter {
@@ -60,12 +60,12 @@ class MacaKeyValueSorter {
   int num_bits_;
 };
 
-void computeExpertFirstTokenOffset(
-    const int* sorted_indices,
-    int total_indices,
-    int num_experts,
-    int64_t* expert_first_token_offset,
-    cudaStream_t stream);
+void computeExpertOffsetsAndInverse(int const* sorted_indices,
+                                    int const total_indices,
+                                    int const num_experts,
+                                    int64_t* expert_first_token_offset,
+                                    int const* sorted_rows, int* inverse,
+                                    cudaStream_t stream);
 
 template <typename Sorter>
 void sortAndScanExpert(
@@ -80,7 +80,7 @@ void sortAndScanExpert(
     int k,
     Sorter& sorter,
     void* workspace,
-    cudaStream_t stream);
+    cudaStream_t stream, int* inverse = nullptr);
 
 template <typename T>
 void expandInputRowsKernelLauncher(

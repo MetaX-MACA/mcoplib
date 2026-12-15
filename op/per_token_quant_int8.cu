@@ -8,6 +8,8 @@
 #include <cub/util_type.cuh>
 
 #include "../include/int8_quant_kernel.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 typedef __NATIVE_VECTOR__(4, float) v4f32;
 typedef __NATIVE_VECTOR__(4, _Float16) v4f16;
 
@@ -537,6 +539,9 @@ void per_token_quant_int8_pack(
     at::Tensor const& input  // [..., hidden_size]
     )
 {
+  DEBUG_TRACE_PARAMS(out, input);
+  DEBUG_DUMP_PARAMS(out, input);
+
   TORCH_CHECK(input.is_contiguous());
   TORCH_CHECK(out.is_contiguous());
   TORCH_CHECK(input.element_size() == 2, "input type only support bf16/fp16");

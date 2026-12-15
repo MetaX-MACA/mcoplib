@@ -5,16 +5,18 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math_constants.h>
-#include <torch/library.h>
+#include <torch/csrc/stable/library.h>
 #include <torch/headeronly/core/ScalarType.h>
-#include <torch/all.h>
-#include <c10/cuda/CUDAGuard.h>
+#include "../../torch_utils.h"
 
 #include <cstdio>
 #include <optional>
 #include <type_traits>
 
 #include "dcp_direct_common.cuh"
+
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -214,99 +216,101 @@ __global__ void wait_lse_combine_kernel(
 }
 
 void direct_dcp_a2a_lse_reduce(
-    const torch::Tensor& partial_output,
-    const torch::Tensor& partial_lse,
-    const std::optional<torch::Tensor>& seq_lens,
-    const std::optional<torch::Tensor>& query_start_loc,
-    const torch::Tensor& peer_output_ptrs,
-    const torch::Tensor& peer_lse_ptrs,
-    const torch::Tensor& peer_signal_ptrs,
-    torch::Tensor& received_output, torch::Tensor& received_lse,
-    torch::Tensor& received_signal, torch::Tensor& epoch,
-    torch::Tensor& combined_output, int64_t world_size, int64_t rank,
+    const torch::stable::Tensor& partial_output,
+    const torch::stable::Tensor& partial_lse,
+    const std::optional<torch::stable::Tensor>& seq_lens,
+    const std::optional<torch::stable::Tensor>& query_start_loc,
+    const torch::stable::Tensor& peer_output_ptrs,
+    const torch::stable::Tensor& peer_lse_ptrs,
+    const torch::stable::Tensor& peer_signal_ptrs,
+    torch::stable::Tensor& received_output, torch::stable::Tensor& received_lse,
+    torch::stable::Tensor& received_signal, torch::stable::Tensor& epoch,
+    torch::stable::Tensor& combined_output, int64_t world_size, int64_t rank,
     int64_t max_num_tokens, bool is_lse_base_on_e) {
-  TORCH_CHECK(partial_output.is_cuda() && partial_lse.is_cuda(),
+  DEBUG_TRACE_PARAMS(partial_output, partial_lse, seq_lens, query_start_loc, peer_output_ptrs, peer_lse_ptrs, peer_signal_ptrs, received_output, received_lse, received_signal, epoch, combined_output, world_size, rank, max_num_tokens, is_lse_base_on_e);
+  DEBUG_DUMP_PARAMS(partial_output, partial_lse, seq_lens, query_start_loc, peer_output_ptrs, peer_lse_ptrs, peer_signal_ptrs, received_output, received_lse, received_signal, epoch, combined_output, world_size, rank, max_num_tokens, is_lse_base_on_e);
+  STD_TORCH_CHECK(partial_output.is_cuda() && partial_lse.is_cuda(),
                   "partial output and LSE must be CUDA tensors");
   auto output_dtype = partial_output.scalar_type();
-  TORCH_CHECK(output_dtype == torch::ScalarType::Half ||
-                      output_dtype == torch::ScalarType::BFloat16,
+  STD_TORCH_CHECK(output_dtype == torch::headeronly::ScalarType::Half ||
+                      output_dtype == torch::headeronly::ScalarType::BFloat16,
                   "direct DCP A2A only supports FP16 and BF16 output");
   auto lse_dtype = partial_lse.scalar_type();
-  TORCH_CHECK(lse_dtype == torch::ScalarType::Float ||
-                      lse_dtype == torch::ScalarType::Half ||
-                      lse_dtype == torch::ScalarType::BFloat16,
+  STD_TORCH_CHECK(lse_dtype == torch::headeronly::ScalarType::Float ||
+                      lse_dtype == torch::headeronly::ScalarType::Half ||
+                      lse_dtype == torch::headeronly::ScalarType::BFloat16,
                   "partial LSE must be FP32, FP16, or BF16");
-  TORCH_CHECK(partial_output.dim() == 3 && partial_lse.dim() == 2,
+  STD_TORCH_CHECK(partial_output.dim() == 3 && partial_lse.dim() == 2,
                   "expected output [T,H,D] and LSE [T,H]");
-  TORCH_CHECK(world_size > 1, "world_size must be greater than 1");
-  TORCH_CHECK(rank >= 0 && rank < world_size, "invalid rank");
+  STD_TORCH_CHECK(world_size > 1, "world_size must be greater than 1");
+  STD_TORCH_CHECK(rank >= 0 && rank < world_size, "invalid rank");
 
   int64_t num_tokens = partial_output.size(0);
   int64_t total_heads = partial_output.size(1);
   int64_t head_dim = partial_output.size(2);
   int64_t output_token_stride = partial_output.stride(0);
   int64_t lse_token_stride = partial_lse.stride(0);
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       partial_output.stride(2) == 1 && partial_output.stride(1) == head_dim &&
           output_token_stride >= total_heads * head_dim &&
           output_token_stride % 8 == 0,
       "partial output must have packed heads and an aligned token stride");
-  TORCH_CHECK(partial_lse.stride(1) == 1 && lse_token_stride >= total_heads,
+  STD_TORCH_CHECK(partial_lse.stride(1) == 1 && lse_token_stride >= total_heads,
                   "partial LSE must have packed heads");
-  TORCH_CHECK(num_tokens > 0 && num_tokens <= max_num_tokens,
+  STD_TORCH_CHECK(num_tokens > 0 && num_tokens <= max_num_tokens,
                   "token count exceeds symmetric buffer capacity");
-  TORCH_CHECK(total_heads % world_size == 0,
+  STD_TORCH_CHECK(total_heads % world_size == 0,
                   "attention heads must divide evenly across DCP ranks");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       partial_lse.size(0) == num_tokens && partial_lse.size(1) == total_heads,
       "LSE shape must match attention output");
-  TORCH_CHECK(head_dim % 8 == 0,
+  STD_TORCH_CHECK(head_dim % 8 == 0,
                   "head_dim must be divisible by 8 for 16-byte stores");
   int64_t heads_per_rank = total_heads / world_size;
-  TORCH_CHECK(combined_output.scalar_type() == output_dtype &&
+  STD_TORCH_CHECK(combined_output.scalar_type() == output_dtype &&
                       combined_output.is_contiguous() &&
                       combined_output.is_cuda(),
                   "combined output must match the contiguous CUDA input");
-  TORCH_CHECK(combined_output.size(0) == num_tokens &&
+  STD_TORCH_CHECK(combined_output.size(0) == num_tokens &&
                       combined_output.size(1) == heads_per_rank &&
                       combined_output.size(2) == head_dim,
                   "combined output has the wrong shape");
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       received_output.scalar_type() == output_dtype &&
-          received_lse.scalar_type() == torch::ScalarType::Float &&
-          received_signal.scalar_type() == torch::ScalarType::Int,
+          received_lse.scalar_type() == torch::headeronly::ScalarType::Float &&
+          received_signal.scalar_type() == torch::headeronly::ScalarType::Int,
       "invalid symmetric staging dtypes");
-  TORCH_CHECK(
-      peer_output_ptrs.scalar_type() == torch::ScalarType::Long &&
-          peer_lse_ptrs.scalar_type() == torch::ScalarType::Long &&
-          peer_signal_ptrs.scalar_type() == torch::ScalarType::Long,
+  STD_TORCH_CHECK(
+      peer_output_ptrs.scalar_type() == torch::headeronly::ScalarType::Long &&
+          peer_lse_ptrs.scalar_type() == torch::headeronly::ScalarType::Long &&
+          peer_signal_ptrs.scalar_type() == torch::headeronly::ScalarType::Long,
       "peer pointer tables must be int64");
   const int32_t* seq_lens_ptr = nullptr;
   const int32_t* query_start_loc_ptr = nullptr;
   int64_t num_seqs = 0;
-  TORCH_CHECK(seq_lens.has_value() == query_start_loc.has_value(),
+  STD_TORCH_CHECK(seq_lens.has_value() == query_start_loc.has_value(),
                   "seq_lens and query_start_loc must be provided together");
   if (seq_lens.has_value() && query_start_loc.has_value()) {
-    TORCH_CHECK(
+    STD_TORCH_CHECK(
         seq_lens->is_cuda() && seq_lens->dim() == 1 &&
             seq_lens->stride(0) == 1 &&
-            seq_lens->scalar_type() == torch::ScalarType::Int,
+            seq_lens->scalar_type() == torch::headeronly::ScalarType::Int,
         "seq_lens must be a contiguous 1-D int32 CUDA tensor");
-    TORCH_CHECK(
+    STD_TORCH_CHECK(
         query_start_loc->is_cuda() && query_start_loc->dim() == 1 &&
             query_start_loc->stride(0) == 1 &&
             query_start_loc->scalar_type() ==
-                torch::ScalarType::Int,
+                torch::headeronly::ScalarType::Int,
         "query_start_loc must be a contiguous 1-D int32 CUDA tensor");
     num_seqs = seq_lens->size(0);
-    TORCH_CHECK(num_seqs > 0 && query_start_loc->size(0) == num_seqs + 1,
+    STD_TORCH_CHECK(num_seqs > 0 && query_start_loc->size(0) == num_seqs + 1,
                     "query_start_loc must contain one boundary per sequence");
     seq_lens_ptr = seq_lens->const_data_ptr<int32_t>();
     query_start_loc_ptr = query_start_loc->const_data_ptr<int32_t>();
   }
 
-  at::cuda::OptionalCUDAGuard const device_guard(partial_output.device());
-  auto stream = at::cuda::getCurrentCUDAStream(partial_output.get_device());
+  torch::stable::accelerator::DeviceGuard const device_guard(partial_output.get_device_index());
+  auto stream = ::get_current_cuda_stream(partial_output.get_device_index());
   constexpr int kExchangeThreads = 256;
   constexpr int kCombineThreads = 128;
 
@@ -326,9 +330,9 @@ void direct_dcp_a2a_lse_reduce(
             max_num_tokens, num_seqs, heads_per_rank, head_dim,
             output_token_stride, lse_token_stride);
   };
-  if (lse_dtype == torch::ScalarType::Float) {
+  if (lse_dtype == torch::headeronly::ScalarType::Float) {
     launch_dispatch.operator()<float>();
-  } else if (lse_dtype == torch::ScalarType::BFloat16) {
+  } else if (lse_dtype == torch::headeronly::ScalarType::BFloat16) {
     launch_dispatch.operator()<__nv_bfloat16>();
   } else {
     launch_dispatch.operator()<__half>();
@@ -355,7 +359,7 @@ void direct_dcp_a2a_lse_reduce(
             world_size, num_tokens, max_num_tokens, heads_per_rank, head_dim,
             is_lse_base_on_e);
   };
-  if (output_dtype == torch::ScalarType::BFloat16) {
+  if (output_dtype == torch::headeronly::ScalarType::BFloat16) {
     launch_combine.operator()<__nv_bfloat16>();
   } else {
     launch_combine.operator()<__half>();
@@ -365,7 +369,7 @@ void direct_dcp_a2a_lse_reduce(
 
 }  // namespace
 
-TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_a2a_ops) {
+STABLE_TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_a2a_ops) {
   direct_dcp_a2a_ops.def(
       "direct_dcp_a2a_lse_reduce("
       "Tensor partial_output, Tensor partial_lse, Tensor? seq_lens, "
@@ -376,6 +380,6 @@ TORCH_LIBRARY_FRAGMENT(_C, direct_dcp_a2a_ops) {
       "int max_num_tokens, bool is_lse_base_on_e) -> ()");
 }
 
-TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_a2a_ops) {
-  direct_dcp_a2a_ops.impl("direct_dcp_a2a_lse_reduce", torch::kCUDA, &direct_dcp_a2a_lse_reduce);
+STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, direct_dcp_a2a_ops) {
+  direct_dcp_a2a_ops.impl("direct_dcp_a2a_lse_reduce", TORCH_BOX(&direct_dcp_a2a_lse_reduce));
 }

@@ -114,7 +114,35 @@ std::vector<at::Tensor> sparse_attention_fwd(
     int64_t d_v,
     bool return_lse);
 
+void sparse_prefill_q8kv8_dispatch(
+    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+    const at::Tensor& q_scale, const at::Tensor& kv_scale,
+    const at::Tensor& out, const at::Tensor& max_logits, const at::Tensor& lse,
+    int64_t s_q, int64_t s_kv, int64_t h_q, int64_t h_kv, int64_t d_qk,
+    int64_t d_v, int64_t topk, double sm_scale, int64_t cuda_stream);
+
+void sparse_prefill_q8kv8_dispatch_full(
+    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+    const at::Tensor& q_scale, const at::Tensor& kv_scale,
+    const at::Tensor& attn_sink,
+    const at::Tensor& topk_length,
+    const at::Tensor& out, const at::Tensor& max_logits, const at::Tensor& lse,
+    int64_t s_q, int64_t s_kv, int64_t h_q, int64_t h_kv, int64_t d_qk,
+    int64_t d_v, int64_t topk, double sm_scale, int64_t cuda_stream);
+
+void sparse_prefill_q8kv8_dispatch_topk_length(
+    const at::Tensor& q, const at::Tensor& kv, const at::Tensor& indices,
+    const at::Tensor& q_scale, const at::Tensor& kv_scale,
+    const at::Tensor& topk_length,
+    const at::Tensor& out, const at::Tensor& max_logits, const at::Tensor& lse,
+    int64_t s_q, int64_t s_kv, int64_t h_q, int64_t h_kv, int64_t d_qk,
+    int64_t d_v, int64_t topk, double sm_scale, int64_t cuda_stream);
+
 void sparse_attention_clear_cache();
+void chunk_kda_fwd_intra_token_parallel(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& g,
+    const at::Tensor& beta, const at::Tensor& aqk, const at::Tensor& akk,
+    double scale);
 //     torch::Tensor const& out,
 //     torch::Tensor const& q_nope,
 //     torch::Tensor const& q_pe,
@@ -261,6 +289,10 @@ void dsv4_fused_q_norm_rope(
     const at::Tensor& positions,
     double eps);
 
+std::tuple<at::Tensor, at::Tensor> fused_invrope_wo_a_bf16_int8_cuda(
+    const at::Tensor& x, const at::Tensor& weight,
+    const at::Tensor& freqs_real, const at::Tensor& positions);
+
 void dsv4_fused_k_norm_rope_flashmla(
     const at::Tensor& kv,
     const at::Tensor& kv_weight,
@@ -280,6 +312,21 @@ void dsv4_fused_q_indexer_rope_hadamard_quant(
     const at::Tensor& freqs_cis,
     const at::Tensor& positions);
 
+void deepseek_qk_rope(
+    at::Tensor& q, 
+    std::optional<at::Tensor> k,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    bool inverse);
+
+void sgl_fused_hc_head(
+    torch::Tensor output,
+    torch::Tensor x,
+    torch::Tensor hc_fn,
+    torch::Tensor hc_scale,
+    torch::Tensor hc_base,
+    double norm_eps,
+    double hc_eps);
 /*
  * MiniMax-M3 fused GemmaRMSNorm + partial NeoX RoPE (AOT port of
  * sglang_jit/fused_gemma_qknorm_rope.cuh). Multi-group, in-place over qkv.
@@ -1070,7 +1117,9 @@ void per_token_cast_to_fp8(
     torch::Tensor& out,
     torch::Tensor& scale,
     torch::Tensor const& input,
-    bool trans_scale=false);
+    bool trans_scale=false,
+    double eps=1e-10,
+    bool scale_ue8m0=false);
 /*
  * From csrc/sgl_diffusion/elementwise
  */
@@ -1082,3 +1131,6 @@ torch::Tensor timestep_embedding(
     double downscale_freq_shift,
     double scale,
     int64_t max_period);
+
+void silu_and_mul_clamp_check(const torch::Tensor& input,
+                        torch::Tensor& output, double swiglu_limit);

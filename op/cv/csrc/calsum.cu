@@ -67,7 +67,7 @@ __global__ void calsum_no_mask_kernel(const T* __restrict input, D* __restrict d
     sum = ScanWarp<D>(sum);
     int warp_id = threadIdx.x >> 6;
     int lane_id = threadIdx.x & 63;
-    if(lane_id == 0) {
+    if(lane_id == 63) {
         acc_buffer[warp_id] = sum;
     }
     __syncthreads();
@@ -120,7 +120,7 @@ __global__ void calsum_mask_kernel(const T* __restrict input, const unsigned cha
     sum = ScanWarp<D>(sum);
     int warp_id = threadIdx.x >> 6;
     int lane_id = threadIdx.x & 63;
-    if(lane_id == 0) {
+    if(lane_id == 63) {
         acc_buffer[warp_id] = sum;
     }
     __syncthreads();

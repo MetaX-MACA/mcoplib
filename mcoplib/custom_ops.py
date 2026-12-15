@@ -4,6 +4,13 @@ import torch
 import torch.library
 import mcoplib.op as ops
 
+# The vLLM extension is optional for the existing generic wrappers.
+try:
+    import mcoplib._C  # noqa: F401 -- registers torch.ops._C
+except ModuleNotFoundError as exc:
+    if exc.name != "mcoplib._C":
+        raise
+
 def _prepare_add_rms_norm_args(input, weight,  epsilon):
 
     if input is None:
@@ -124,3 +131,49 @@ def rms_norm_dynamic_per_token_quant(
     ops.rms_norm_dynamic_per_token_quant_custom(
         output, input, weight, scales, epsilon, scale_ub, residual)
     return output, scales
+
+
+def masked_m_swiglustep_mul_per_block_quant(
+    y: torch.Tensor,
+    counts: torch.Tensor,
+    *,
+    limit: float = 7.0,
+    group_size: int = 128,
+    shared_expert: int = -1,
+    shared_limit: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize valid expert rows; scales use stride (T*G, 1, T).
+
+    Input is BF16 (E, T, 2H), counts is device INT32 (E,), and G=H/128.
+    Padding outputs are unspecified. Shared experts retain BF16 rounding.
+    """
+    if not hasattr(torch.ops._C, "masked_m_swiglustep_mul_per_block_quant"):
+        raise RuntimeError(
+            "masked_m_swiglustep_mul_per_block_quant requires a mcoplib vLLM "
+            "extension built with this operator"
+        )
+    return torch.ops._C.masked_m_swiglustep_mul_per_block_quant(
+        y, counts, limit, group_size, shared_expert, shared_limit
+    )
+
+
+def _masked_m_swiglustep_mul_per_block_quant_fake(
+    y, counts, limit=7.0, group_size=128, shared_expert=-1, shared_limit=None
+):
+    experts, capacity, width = y.shape
+    hidden = width // 2
+    groups = hidden // group_size
+    q = torch.empty((experts, capacity, hidden), device=y.device,
+                    dtype=torch.float8_e4m3fn)
+    scales = torch.empty_strided(
+        (experts, capacity, groups), (capacity * groups, 1, capacity),
+        device=y.device, dtype=torch.float32,
+    )
+    return q, scales
+
+
+# Older or non-vLLM builds must still be able to import the generic wrappers.
+if hasattr(torch.ops._C, "masked_m_swiglustep_mul_per_block_quant"):
+    torch.library.register_fake("_C::masked_m_swiglustep_mul_per_block_quant")(
+        _masked_m_swiglustep_mul_per_block_quant_fake
+    )

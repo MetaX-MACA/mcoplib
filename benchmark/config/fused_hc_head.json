@@ -1,0 +1,10 @@
+{
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "tokens": [1, 16, 64, 128, 256, 512, 1024, 2048, 4096, 8192],
+    "hc_mult": 4,
+    "hidden": 5120,
+    "norm_eps": 1e-6,
+    "hc_eps": 1e-6,
+    "dtype": "bfloat16",
+    "samples": 100
+}

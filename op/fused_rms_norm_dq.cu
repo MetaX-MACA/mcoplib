@@ -965,6 +965,18 @@ void rms_norm_dynamic_per_token_quant_dispatch(
                     var_epsilon, hidden_size, after_res.data_ptr<scalar_in_t>(), after_norm.data_ptr<scalar_in_t>(), nullptr);
           });
     }
+  } else if(weight.dtype() == torch::kFloat16) {
+    auto* w = reinterpret_cast<half*>(weight.data_ptr<at::Half>());
+    auto* smooth = reinterpret_cast<half*>(smooth_scale.data_ptr<at::Half>());
+    if (residual.has_value()) {
+      MOE_DISPATCH_QUANT_TYPES(out.scalar_type(), "rms_norm_dynamic_per_token_quant_kernel", [&] {
+        rms_norm_dynamic_per_token_quant_kernel<scalar_in_t, scalar_t, half, true><<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(), scales.data_ptr<float>(), input.data_ptr<scalar_in_t>(), w, smooth, var_epsilon, hidden_size, after_res.data_ptr<scalar_in_t>(), after_norm.data_ptr<scalar_in_t>(), residual->data_ptr<scalar_in_t>());
+      });
+    } else {
+      MOE_DISPATCH_QUANT_TYPES(out.scalar_type(), "rms_norm_dynamic_per_token_quant_kernel", [&] {
+        rms_norm_dynamic_per_token_quant_kernel<scalar_in_t, scalar_t, half, false><<<grid, block, 0, stream>>>(out.data_ptr<scalar_t>(), scales.data_ptr<float>(), input.data_ptr<scalar_in_t>(), w, smooth, var_epsilon, hidden_size, after_res.data_ptr<scalar_in_t>(), after_norm.data_ptr<scalar_in_t>(), nullptr);
+      });
+    }
   } else if(weight.dtype() == torch::kFloat32) {
     if (residual.has_value()) {
       MOE_DISPATCH_QUANT_TYPES(

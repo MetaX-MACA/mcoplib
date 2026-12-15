@@ -159,6 +159,42 @@ def run(num_tokens_cases=None, sp_size_cases=None):
     assert all_pass, "moe_softmax_topk accuracy check failed"
 
 
+import pytest
+
+
+def _check_topk_contract(x, k):
+    weights=torch.full((x.shape[0],k),-99.,device='cuda')
+    ids=torch.full((x.shape[0],k),-99,dtype=torch.int32,device='cuda')
+    ops.moe_softmax_topk(weights,ids,x,True)
+    torch.cuda.synchronize()
+    order=torch.argsort(x.cpu(),dim=-1,descending=True,stable=True)[:,:k]
+    ref=torch.softmax(x.cpu().gather(1,order).double(),dim=-1).float()
+    torch.testing.assert_close(ids.cpu(),order.to(torch.int32),rtol=0,atol=0)
+    torch.testing.assert_close(weights.cpu(),ref,rtol=1e-5,atol=1e-6)
+
+@pytest.mark.parametrize('k', [4, 3])
+@pytest.mark.parametrize('rows', [1, 16, 17])
+def test_rows_have_independent_weights(k, rows):
+    x=torch.arange(16,device='cuda').float()[None,:]*torch.arange(1, rows + 1,device='cuda').float()[:,None]/16
+    _check_topk_contract(x,k)
+
+@pytest.mark.parametrize('shift',[0.,100.,-1000.],ids=['moderate_control','positive_shift','negative_shift'])
+def test_large_expert_softmax_shift_invariance(shift):
+    x=torch.arange(1024,device='cuda').float().view(1,-1)/1024+shift
+    _check_topk_contract(x,8)
+
+@pytest.mark.parametrize('e', [128, 255, 256, 288])
+def test_finite_minimum_logits_have_distinct_experts(e):
+    x=torch.full((32,e),torch.finfo(torch.float32).min,device='cuda')
+    _check_topk_contract(x,8)
+
+
+
+
+
+
+
+
 if __name__ == "__main__":
     args = parse_args()
     run(args.num_tokens, args.sp_size)

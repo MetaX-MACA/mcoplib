@@ -19,6 +19,9 @@ https://github.com/qwopqwop200/GPTQ-for-LLaMa
 #include "qdq_4.cuh"
 #include "qdq_8.cuh"
 
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
+
 namespace sglang {
 namespace gptq {
 
@@ -1916,6 +1919,8 @@ torch::Tensor gptq_gemm(
     torch::Tensor b_g_idx,
     bool use_shuffle,
     int64_t bit) {
+  DEBUG_TRACE_PARAMS(a, b_q_weight, b_gptq_qzeros, b_gptq_scales, b_g_idx, use_shuffle, bit);
+  DEBUG_DUMP_PARAMS(a, b_q_weight, b_gptq_qzeros, b_gptq_scales, b_g_idx, use_shuffle, bit);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(a));
   auto options = torch::TensorOptions().dtype(a.dtype()).device(a.device());
   at::Tensor c = torch::empty({a.size(0), b_q_weight.size(1)}, options);
@@ -1940,6 +1945,8 @@ torch::Tensor gptq_gemm(
 }
 
 void gptq_shuffle(torch::Tensor q_weight, torch::Tensor q_perm, int64_t bit) {
+  DEBUG_TRACE_PARAMS(q_weight, q_perm, bit);
+  DEBUG_DUMP_PARAMS(q_weight, q_perm, bit);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(q_weight));
   sglang::gptq::shuffle_exllama_weight(
       (uint32_t*)q_weight.data_ptr(),

@@ -4,6 +4,8 @@
 #include <torch/library.h>
 
 #include "mscclpp_allreduce.cuh"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 enum MscclContextSelection {
   MSCCL1NODELL = 1,
@@ -59,6 +61,8 @@ fptr_t mscclpp_init_context(
     const std::vector<int64_t>& rank_to_node,
     const std::vector<int64_t>& rank_to_ib,
     const int64_t context_selection) {
+  DEBUG_TRACE_PARAMS(unique_id, rank, world_size, scratch, put_buffer, nranks_per_node, rank_to_node, rank_to_ib, context_selection);
+  DEBUG_DUMP_PARAMS(unique_id, rank, world_size, scratch, put_buffer, nranks_per_node, rank_to_node, rank_to_ib, context_selection);
   MscclContext* context_ptr = new MscclContext(static_cast<MscclContextSelection>(context_selection));
   mscclpp::UniqueId uid = _tensor2unique_id(unique_id);
   if (context_selection == MSCCL1NODELL) {
@@ -93,6 +97,8 @@ bool _mscclpp_is_weak_contiguous(torch::Tensor& t) {
          (t.storage().nbytes() - t.storage_offset() * t.element_size() == t.numel() * t.element_size());
 }
 void mscclpp_allreduce(fptr_t _context, torch::Tensor& inp, torch::Tensor& out, int64_t nthreads, int64_t nblocks) {
+  DEBUG_TRACE_PARAMS(_context, inp, out, nthreads, nblocks);
+  DEBUG_DUMP_PARAMS(_context, inp, out, nthreads, nblocks);
   MscclContext* context = reinterpret_cast<MscclContext*>(_context);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();

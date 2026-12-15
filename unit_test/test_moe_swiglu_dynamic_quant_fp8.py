@@ -309,6 +309,54 @@ class TestMoeSwigluDynamicQuantFP8(unittest.TestCase):
                     f"rel_l2={metrics['relative_l2']:.7f}"
                 )
 
+    def test_bf16_fp8_vector_widths(self):
+        # Cover every specialization, the runtime-width loop and scalar tails.
+        for cm in (*range(256, 4353, 256), 5120, 8192, 1279, 1281):
+            with self.subTest(cm=cm):
+                self._check_fp8_stores(cm, [0, 2, 0, 1, 4, 0])
+        # Cross a 64-lane ballot boundary, including repeated offsets and a
+        # final incomplete ballot. Above 256 experts use the tiled fallback.
+        for experts in (64, 65, 128, 255, 256, 257):
+            with self.subTest(experts=experts):
+                counts = [0] * experts
+                counts[0], counts[32], counts[-1] = 1, 2, 4
+                self._check_fp8_stores(1280, counts)
+
+    def _check_fp8_stores(self, cm, counts):
+        rows = sum(counts)
+        counts = torch.tensor(counts, dtype=torch.int32)
+        starts = (counts.cumsum(0, dtype=torch.int32) - counts).cuda()
+        rng = torch.Generator().manual_seed(1280)
+        x = torch.randn(rows, 2 * cm, dtype=torch.bfloat16, generator=rng)
+        x[1].zero_()
+        smooth = torch.rand(len(counts), cm, generator=rng) + 0.5
+        gate, up = x.float().chunk(2, dim=1)
+        ref = F.silu(gate) * up * torch.repeat_interleave(smooth, counts.long(), dim=0)
+        expected_scale = ref.abs().amax(dim=1) / FP8_MAX
+        expected = (ref / expected_scale.clamp_min(1e-30)[:, None]).clamp(-FP8_MAX, FP8_MAX)
+        x, smooth, counts = x.cuda(), smooth.cuda(), counts.cuda()
+
+        # Force scalar, four-byte and eight-byte store alignment on identical data.
+        scalar_codes = None
+        for offset in (1, 4, 8):
+            with self.subTest(offset=offset):
+                buf = torch.full((rows * cm + 16,), 0x7F, dtype=torch.uint8, device="cuda")
+                y = buf[offset:offset + rows * cm].view(FP8_DTYPE).view(rows, cm)
+                scale = torch.empty(rows, device="cuda")
+                self.op(x, smooth, starts, counts, y, scale, len(counts))
+                torch.testing.assert_close(scale.cpu(), expected_scale, rtol=1e-5, atol=1e-8)
+                codes = y.cpu().view(torch.uint8)
+                if offset == 1:
+                    scalar_codes = codes
+                    # Allow only ties at E4M3 rounding boundaries.
+                    ref_error = (expected.to(FP8_DTYPE).float() - expected).abs()
+                    error = (codes.view(FP8_DTYPE).float() - expected).abs()
+                    torch.testing.assert_close(error, ref_error, rtol=0, atol=0.001)
+                else:
+                    torch.testing.assert_close(codes, scalar_codes, rtol=0, atol=0)
+                self.assertTrue((buf[:offset] == 0x7F).all().item())
+                self.assertTrue((buf[offset + rows * cm:] == 0x7F).all().item())
+
     def test_all_zero_input(self):
         _run_correctness_case(
             self.op, 16, torch.bfloat16, "sparse", zero_input=True

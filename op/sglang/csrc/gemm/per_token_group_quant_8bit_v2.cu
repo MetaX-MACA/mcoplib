@@ -5,6 +5,8 @@
 #include "vec_dtypes.cuh"
 
 #include "utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 template <int THREADS_PER_SUBWARP>
 __device__ __forceinline__ float GroupReduceMax(float val, const int tid) {
@@ -405,6 +407,8 @@ void sgl_per_token_group_quant_8bit_v2(
     bool scale_ue8m0,
     bool fuse_silu_and_mul,
     const std::optional<torch::Tensor>& masked_m) {
+  DEBUG_TRACE_PARAMS(input, output_q, output_s, group_size, eps, min_8bit, max_8bit, scale_ue8m0, fuse_silu_and_mul, masked_m);
+  DEBUG_DUMP_PARAMS(input, output_q, output_s, group_size, eps, min_8bit, max_8bit, scale_ue8m0, fuse_silu_and_mul, masked_m);
   CHECK_INPUT(input);
   CHECK_INPUT(output_q);
   TORCH_CHECK(input.numel() > 0);

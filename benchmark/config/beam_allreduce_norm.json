@@ -1,0 +1,19 @@
+{
+    "device_id": 0,
+    "device_name": ["MetaX C500", "MetaX C600-UL", "Metax C600-U"],
+    "num_tokens": [1, 128, 1024, 2048],
+    "hidden_size": [2048, 4096, 7168],
+    "world": 2,
+    "one_shot": [true, false],
+    "small_batch": false,
+    "post_norm": true,
+    "next_norm": true,
+    "scaled": true,
+    "post_eps": 1e-6,
+    "next_eps": 1e-6,
+    "x_scale": 0.125,
+    "r_scale": 0.9682458365518543,
+    "dtype": "bfloat16",
+    "seed": 42,
+    "samples": 100
+}

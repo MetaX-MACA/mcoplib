@@ -9,6 +9,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 namespace {
 
@@ -417,6 +419,8 @@ void silu_mul_quant_varlen(
     bool enable_pdl,
     const c10::optional<torch::Tensor>& workspace,
     int64_t persistent_grid) {
+  DEBUG_TRACE_PARAMS(input, output, output_scale, masked_m, topk, scale_ue8m0, transposed, swizzle, swiglu_limit, enable_pdl, workspace, persistent_grid);
+  DEBUG_DUMP_PARAMS(input, output, output_scale, masked_m, topk, scale_ue8m0, transposed, swizzle, swiglu_limit, enable_pdl, workspace, persistent_grid);
   TORCH_CHECK(!enable_pdl,
               "silu_mul_quant_varlen does not support enable_pdl=true on "
               "the current MetaX backend");

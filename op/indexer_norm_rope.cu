@@ -10,6 +10,8 @@
 #include "../include/indexer_norm_rope.h"
 #include "../kernel/utils.cuh"
 #include "../kernel/utils.h"
+#include "mcoplib_ops_params_info.hpp"
+#include "mcoplib_ops_params_dump.hpp"
 
 #ifndef __shfl_xor_sync_16
 #define __shfl_xor_sync_16(mask, value, offset) __shfl_xor_sync(mask, value, offset, 16)
@@ -423,6 +425,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> indexer_norm_rope(
     torch::Tensor const& cos, torch::Tensor const& sin,
     torch::Tensor const& positions, int64_t head_dim, int64_t rotary_dim,
     double eps, double q_weight_bias) {
+  DEBUG_TRACE_PARAMS(q, k, z, qw, kw, kb, cos, sin, positions, head_dim, rotary_dim, eps, q_weight_bias);
+  DEBUG_DUMP_PARAMS(q, k, z, qw, kw, kb, cos, sin, positions, head_dim, rotary_dim, eps, q_weight_bias);
+
   auto const qs = validate_input(q, "index_q", head_dim);
   auto const ks = validate_input(k, "index_k", head_dim);
   auto const zs = validate_input(z, "index_z", head_dim);
@@ -449,6 +454,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> indexer_norm_rope_out(
     torch::Tensor const& sin, torch::Tensor const& positions,
     int64_t head_dim, int64_t rotary_dim, double eps,
     double q_weight_bias) {
+  DEBUG_TRACE_PARAMS(q, k, z, q_out, k_out, qw, kw, kb, cos, sin, positions, head_dim, rotary_dim, eps, q_weight_bias);
+  DEBUG_DUMP_PARAMS(q, k, z, q_out, k_out, qw, kw, kb, cos, sin, positions, head_dim, rotary_dim, eps, q_weight_bias);
+
   auto const qs = validate_input(q, "index_q", head_dim);
   auto const ks = validate_input(k, "index_k", head_dim);
   auto const zs = validate_input(z, "index_z", head_dim);
@@ -482,6 +490,9 @@ torch::Tensor indexer_norm_rope_packed_(
     torch::Tensor const& sin, torch::Tensor const& positions,
     int64_t q_heads, int64_t k_heads, int64_t head_dim,
     int64_t rotary_dim, double eps, double q_weight_bias) {
+  DEBUG_TRACE_PARAMS(qkz, qw, kw, kb, cos, sin, positions, q_heads, k_heads, head_dim, rotary_dim, eps, q_weight_bias);
+  DEBUG_DUMP_PARAMS(qkz, qw, kw, kb, cos, sin, positions, q_heads, k_heads, head_dim, rotary_dim, eps, q_weight_bias);
+
   TORCH_CHECK(qkz.is_cuda() && qkz.is_contiguous() &&
                   qkz.scalar_type() == at::ScalarType::BFloat16 && qkz.dim() == 2,
               "index_qkz must be contiguous CUDA bfloat16 [T, packed_width]");

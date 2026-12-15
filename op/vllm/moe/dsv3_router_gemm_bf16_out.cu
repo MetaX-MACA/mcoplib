@@ -19,7 +19,7 @@
  */
 
 #include <cstdint>
-#include <torch/all.h>
+#include "../torch_utils.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -185,7 +185,7 @@ void invokeRouterGemmBf16Output(
       mat_b);
 
 
-  TORCH_CHECK(
+  STD_TORCH_CHECK(
       err == cudaSuccess,
       "cudaLaunchKernelEx failed: ",
       cudaGetErrorString(err));
