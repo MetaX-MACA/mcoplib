@@ -8,6 +8,7 @@
 #include "dispatch_utils.h"
 
 #include "ggml-common.h"
+#include "../../../../kernel/gguf_mxfp4_xcore.cuh"
 #include "vecdotq.cuh"
 #include "dequantize.cuh"
 #include "mmvq.cuh"
@@ -206,6 +207,11 @@ torch::Tensor ggml_mul_mat_vec_a8(torch::Tensor W,  // quant weight
             (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
             (scalar_t*)Y.data_ptr(), col, row, vecs, stream);
         break;
+      case 39:
+        mcoplib_mxfp4::mul_mat_vec_mxfp4_q8_1_cuda<scalar_t, block_q8_1>(
+            (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
+            (scalar_t*)Y.data_ptr(), col, row, vecs, stream);
+        break;
     }
   });
   return Y;
@@ -223,6 +229,13 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
   auto options = torch::TensorOptions().dtype(X.dtype()).device(W.device());
   at::Tensor Y = torch::empty({batch, row}, options);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  if (type == GGML_TYPE_MXFP4 && X.scalar_type() == at::ScalarType::Half &&
+      X.is_contiguous() && batch >= 16) {
+    mcoplib_mxfp4::ggml_mul_mat_mxfp4_f16_mma_cuda<at::Half>(
+        (void*)W.data_ptr(), (void*)X.data_ptr(), (at::Half*)Y.data_ptr(),
+        col, row, batch, row, stream);
+    return Y;
+  }
   options = torch::TensorOptions().dtype(torch::kInt32).device(W.device());
   at::Tensor quant_X = torch::empty({batch, padded / 32 * 9}, options);
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_a8", [&] {
@@ -277,6 +290,11 @@ torch::Tensor ggml_mul_mat_a8(torch::Tensor W,  // quant weight
         break;
       case 14:
         ggml_mul_mat_q6_K_q8_1_cuda(
+            (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
+            (scalar_t*)Y.data_ptr(), col, row, batch, padded, row, stream);
+        break;
+      case 39:
+        mcoplib_mxfp4::ggml_mul_mat_mxfp4_q8_1_cuda<scalar_t, block_q8_1>(
             (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
             (scalar_t*)Y.data_ptr(), col, row, batch, padded, row, stream);
         break;
@@ -384,6 +402,16 @@ torch::Tensor ggml_moe_a8(torch::Tensor X,  // input
             (int*)expert_ids.data_ptr(),
             (int*)num_tokens_post_padded.data_ptr(), W.stride(0), col, row,
             tokens, padded, row, top_k, sorted_token_ids.sizes()[0], stream);
+        break;
+      case 39:
+        mcoplib_mxfp4::ggml_moe_mxfp4_q8_1_cuda<scalar_t, block_q8_1>(
+            (void*)quant_X.data_ptr(), (void*)W.data_ptr(),
+            (scalar_t*)Y.data_ptr(), (int*)sorted_token_ids.data_ptr(),
+            (int*)expert_ids.data_ptr(),
+            (int*)num_tokens_post_padded.data_ptr(),
+            static_cast<size_t>(W.stride(0)) * W.element_size(),
+            static_cast<int>(W.size(0)), col, row, tokens, padded, row, top_k,
+            sorted_token_ids.sizes()[0], stream);
         break;
     }
   });
@@ -523,6 +551,14 @@ torch::Tensor ggml_moe_a8_vec(torch::Tensor X,  // input
             (scalar_t*)Y.data_ptr(), (int*)topk_ids.data_ptr(), top_k, tokens,
             col, row, quant_X.stride(0), stream);
         break;
+      case 39:
+        mcoplib_mxfp4::moe_vec_mxfp4_q8_1_cuda<scalar_t, block_q8_1>(
+            (void*)W.data_ptr(), (void*)quant_X.data_ptr(),
+            (scalar_t*)Y.data_ptr(), (int*)topk_ids.data_ptr(), top_k, tokens,
+            col, row, static_cast<int>(W.size(0)),
+            static_cast<size_t>(W.stride(0)) * W.element_size(),
+            quant_X.stride(0), stream);
+        break;
     }
   });
   return Y;
@@ -552,6 +588,8 @@ int64_t ggml_moe_get_block_size(int64_t type) {
       return MOE_X_Q5_K;
     case 14:
       return MOE_X_Q6_K;
+    case 39:
+      return MOE_X_MXFP4;
   }
   return 0;
 }

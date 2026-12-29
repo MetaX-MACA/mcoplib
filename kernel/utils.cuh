@@ -212,6 +212,14 @@ typedef enum
 
     #define mma_16x16x16bf16(a_reg, b_reg, c_reg) \
         c_reg = __builtin_mxc_mma_16x16x16bf16(a_reg, b_reg, c_reg)
+
+    #if __MACA_ARCH__ >= 1500
+        #define mma_16x16x16i8(a_reg, b_reg, c_reg) \
+            c_reg = __builtin_mxc_mma_16x16x32i8({static_cast<int>(a_reg), 0}, {static_cast<int>(b_reg), 0}, c_reg)
+    #else
+        #define mma_16x16x16i8(a_reg, b_reg, c_reg) \
+            c_reg = __builtin_mxc_mma_16x16x16i8(static_cast<int>(a_reg), static_cast<int>(b_reg), c_reg)
+    #endif
 #endif
 
 
