@@ -162,20 +162,24 @@ __device__ __forceinline__ int32_t ScanWarp64(int32_t val) {
   return val;
 }
 
-// Using this func need blockDimx.x % 32 = 0
+// Requires blockDim.x <= 1024 and blockDim.x % 32 == 0
 __device__ __forceinline__ int32_t ScanBlock(int32_t val, int32_t valid_block_size) {
     __shared__ int smem[32];
     int valid_val = threadIdx.x < valid_block_size ? val : 0;
     int lane = threadIdx.x & 31;
-    int warp_id = threadIdx.x / 31;
+    int warp_id = threadIdx.x >> 5;
     int cum_sum_warp_val = ScanWarp(valid_val);
     if (lane == 31) {
         smem[warp_id] = cum_sum_warp_val;
     }
     __syncthreads();
-    if (warp_id == 0 && threadIdx.x < (valid_block_size  + 31) / 32) {
-        int tmp = ScanWarp(smem[threadIdx.x]);
-        smem[threadIdx.x] = tmp;
+    int num_warps = (valid_block_size + 31) >> 5;
+    if (warp_id == 0) {
+        int warp_total = (threadIdx.x < num_warps) ? smem[threadIdx.x] : 0;
+        int tmp = ScanWarp(warp_total);
+        if (threadIdx.x < num_warps) {
+            smem[threadIdx.x] = tmp;
+        }
     }
     __syncthreads();
     if (warp_id > 0) {
