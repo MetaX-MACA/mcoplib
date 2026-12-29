@@ -577,6 +577,8 @@ static to_cuda_ggml_t<dst_t> ggml_get_to_cuda(int64_t type) {
       return dequantize_row_iq4_xs_cuda;
     case 29:
       return dequantize_row_iq1_m_cuda;
+    case 39:
+      return mcoplib_mxfp4::dequantize_row_mxfp4_cuda<dst_t>;
     default:
       return nullptr;
   }
