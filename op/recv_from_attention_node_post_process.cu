@@ -14,9 +14,10 @@ __global__ void move_hidden_status_from_aten(const scalar_t* input, scalar_t* ou
     const int src_row = ori_index[bidx * 2 + 1];
     const int tgt_row = new_index[bidx * 2 + 1];
     const int tgt_batch_idx = new_index[bidx * 2];
-    const int out_batch_offset = tgt_batch_idx * batch_size * work_count * hidden_size;
-    const int output_off = out_batch_offset + tgt_row * hidden_size;
-    const int input_off = src_row * hidden_size;
+    const int64_t out_batch_offset =
+        static_cast<int64_t>(tgt_batch_idx) * batch_size * work_count * hidden_size;
+    const int64_t output_off = out_batch_offset + static_cast<int64_t>(tgt_row) * hidden_size;
+    const int64_t input_off = static_cast<int64_t>(src_row) * hidden_size;
 
     for (int idx = threadIdx.x; idx < hidden_size; idx += blockDim.x) {
         output[output_off + idx] = input[input_off + idx];
@@ -109,7 +110,7 @@ __global__ void aten_ffn_depart_index_set_kernel(const int* topk_idx, const floa
     int thread_start = thread_end - thread_expert_count;
     int writen_idx = 0;
     
-    #pragma unrolls
+    #pragma unroll
     for (int idx = threadIdx.x * vpt; 
         idx < batch_size * work_count * topk && idx < (threadIdx.x + 1) * vpt; 
         ++idx) {
