@@ -137,7 +137,7 @@ namespace deepseek_moe_gate {
         scalar_t fw_bf16 =  fw_sim + float2scalar<scalar_t>(scalar2float<scalar2_t>(bias[tid]));
         global_score[tid] = fw_sim;
         idx_and_weight[0] = fw_bf16;
-        if constexpr (std::is_same_v<scalar_t, at::BFloat16> || std::is_same_v<scalar_t, at::Half>)
+        if constexpr (std::is_same_v<scalar_t, at::BFloat16> || std::is_same_v<scalar_t, at::Half> || std::is_same_v<scalar_t, nv_bfloat16> || std::is_same_v<scalar_t, half>)
         {
             idx_and_weight[1] = float2scalar<scalar_t>(0.0f);
             *(int32_t*)idx_and_weight |= (tid << 16);
@@ -257,7 +257,7 @@ namespace deepseek_moe_gate {
         scalar_t fw_bf16 = fw_sim + float2scalar<scalar_t>(scalar2float<scalar2_t>(bias[tid]));
         idx_and_weight[0] = fw_bf16;
         global_score[tid] = fw_sim;
-        if constexpr (std::is_same_v<scalar_t, at::BFloat16> || std::is_same_v<scalar_t, at::Half>)
+        if constexpr (std::is_same_v<scalar_t, at::BFloat16> || std::is_same_v<scalar_t, at::Half> || std::is_same_v<scalar_t, nv_bfloat16> || std::is_same_v<scalar_t, half>)
         {
             idx_and_weight[1] = float2scalar<scalar_t>(0.0f);
             *(int32_t*)idx_and_weight |= (tid << 16);
@@ -301,14 +301,13 @@ namespace deepseek_moe_gate {
                 *((uint32_t*)&idx_and_weight[1]) = *((uint32_t*)&max_cache[wave_lane][1]);
             }
             else
-                *(float*)idx_and_weight = ((float*)(max_cache))[wave_lane];
-            __syncthreads();
+                *(int32_t*)idx_and_weight = ((int32_t*)(max_cache))[wave_lane];
             warpSortDescending<scalar_t, 64, 0xffffffffffffffff>(idx_and_weight, tid);
             //Now all values are stored into shared_max_experts
             if constexpr (std::is_same_v<scalar_t, float>)
                 top_k_idx = *((int32_t*)&idx_and_weight[1]);
             else
-                top_k_idx = ((int32_t*)idx_and_weight)[tid] >> 16;
+                top_k_idx = (*(int32_t*)idx_and_weight) >> 16;
         }
         return top_k_idx;
     }

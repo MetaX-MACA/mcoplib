@@ -253,7 +253,7 @@ __device__ __noinline__ void histogram_2048_topk(
         if (above_mask) {
           const int above_count = __popcll(above_mask);
           const int above_rank = __popcll(above_mask & ((1ULL << lane) - 1ULL));
-          int above_base;
+          int above_base = 0;
           if (lane == 0) {
             above_base = atomicAdd(&decode_smem[sOUT_abs], above_count);
           }
@@ -267,7 +267,7 @@ __device__ __noinline__ void histogram_2048_topk(
         if (equal_mask) {
           const int equal_count = __popcll(equal_mask);
           const int equal_rank = __popcll(equal_mask & ((1ULL << lane) - 1ULL));
-          int equal_base;
+          int equal_base = 0;
           if (lane == 0) {
             equal_base = atomicAdd(&decode_smem[sBUF0_abs], equal_count);
           }
@@ -282,7 +282,10 @@ __device__ __noinline__ void histogram_2048_topk(
   __syncthreads();
 
   int remaining_k = TopK - decode_smem[SBASE + sOUT];
-  if (remaining_k <= 0) return;
+  if (remaining_k <= 0) {
+    __syncthreads();
+    return;
+  }
 
   // If all buffered elements fit, output them all (common for short seqs)
   const int raw_buf0 = decode_smem[SBASE + sBUF0];
