@@ -323,6 +323,8 @@ if (BUILD_VLLM_SUBMODULE)
     "${VLLM_SRC_DIR}/moe/dsv3_router_gemm_float_out.cu"
     "${VLLM_SRC_DIR}/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
     "${VLLM_SRC_DIR}/moe/fused_globalize_align_block_size.cu")
+  # mcPyTorch 2.13 declares the stable error helpers under USE_CUDA.
+  set_property(SOURCE "${VLLM_SRC_DIR}/moe/fused_globalize_align_block_size.cu" APPEND PROPERTY COMPILE_DEFINITIONS USE_CUDA)
 
 
   if (USE_MACA AND ENABLE_BLAS_API)
